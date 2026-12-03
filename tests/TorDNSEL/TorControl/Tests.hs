@@ -312,6 +312,13 @@ replies = TestCase $ do
     [_, Reply _ "NEWCONSENSUS" doc : _, _] ->
       2 @=? length (filter ("r " `B.isPrefixOf`) doc)
     _ -> fail "unexpected replies"
+  -- a data line starting with "." comes escaped as ".."
+  dotted <- runConduit $ CL.sourceList
+    [ "250+desc/id/X=\r\nrouter a\r\n..hidden\r\n...\r\n.\r\n250 OK\r\n" ]
+    .| c_replies .| CL.consume
+  case dotted of
+    [Reply _ _ doc : _] -> ["router a", ".hidden", ".."] @=? doc
+    _ -> fail "unexpected replies"
   where
     chunks = [ "250 OK\r\n650+NEWCONSENSUS\r\n"
              , B.unlines (map (`B.append` "\r") nsLines)

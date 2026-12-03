@@ -995,6 +995,10 @@ c_replies = c_lines_any .| line0 []
           Nothing                        -> return $ reverse acc
           Just line | B.null line        -> rest acc
                     | line == B.pack "." -> return $ reverse acc
+                    -- Tor escapes a data line starting with "." by doubling
+                    -- the "." (control-spec, section 2.4).
+                    | B.pack ".." `B.isPrefixOf` line
+                                         -> rest (B.tail line:acc)
                     | otherwise          -> rest (line:acc)
 
     throwProtoError = lift . E.throw . ProtocolError
