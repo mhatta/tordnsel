@@ -14,6 +14,7 @@ module TorDNSEL.ExitList.Tests (tests) where
 
 import qualified Data.ByteString.Char8 as B
 import Data.Either (isLeft)
+import qualified Data.Map as M
 import Network.Socket (HostAddress)
 import Test.HUnit (Test(..), (@=?), (@?))
 
@@ -23,7 +24,7 @@ import TorDNSEL.ExitList
 import TorDNSEL.Util
 
 tests :: Test
-tests = TestList [patterns, namedLists, someAccepted, boundedWork]
+tests = TestList [patterns, namedLists, someAccepted, boundedWork, listHits]
 
 patterns :: Test
 patterns = TestList . map TestCase $
@@ -123,6 +124,39 @@ boundedWork = TestList . map TestCase $
       | k <- [1 .. 10 :: Int] ] ++
       [ Rule Reject 0 0 (2 * k) (2 * k) | k <- [1 .. 60] ] ++
       [ Rule Reject 0 0 0 65535 ]
+    rid = either (error . ($ "")) id . decodeBase16RouterID $
+            B.replicate 40 'A'
+
+-- | Answers to list queries are worked out once per descriptor and kept with
+-- it; a list (or a list's patterns) not worked out is answered when asked.
+listHits :: Test
+listHits = TestList . map TestCase $
+  [ -- the kept answers are the ones worked out from the policy
+    M.fromList [(listKey "web" web, True), (listKey "ssh" ssh, False)]
+      @=? descListHits d
+  , True  @=? descriptorAcceptsDestination (listDestination "web" web) d
+  , False @=? descriptorAcceptsDestination (listDestination "ssh" ssh) d
+  -- the kept answer is used, not worked out again: plant a wrong one
+  , True @=? descriptorAcceptsDestination (listDestination "ssh" ssh)
+               d { descListHits = M.insert (listKey "ssh" ssh) True
+                                           (descListHits d) }
+  -- a list of the same name with other patterns is worked out afresh
+  , True @=? descriptorAcceptsDestination (listDestination "ssh" web) d
+  , True @=? descriptorAcceptsDestination (listDestination "new" web) d
+  -- a policy too complex to evaluate counts as accepting, and says so
+  , (True, True) @=? (descExitsAnywhere g, descPolicyTooComplex g)
+  , (False, False) @=? (descExitsAnywhere n, descPolicyTooComplex n) ]
+  where
+    web = [AddrPortPattern 0 0 80 80, AddrPortPattern 0 0 443 443]
+    ssh = [AddrPortPattern 0 0 22 22]
+    policy = [Rule Reject 0 0 22 22, Rule Accept 0 0 0 65535]
+    d = withListHits (M.fromList [("web", web), ("ssh", ssh)])
+                     (mkDescriptor 0 0 rid policy)
+    g = mkDescriptor 0 0 rid $
+          [ Rule Reject 0 0 (2 * k) (2 * k) | k <- [1 .. 200] ] ++
+          [ Rule Reject (fromIntegral k * 4096) 0xffffffff 0 65535
+          | k <- [1 .. 200 :: Int] ] ++ [Rule Reject 0 0 0 65535]
+    n = mkDescriptor 0 0 rid [Rule Reject 0 0 0 65535]
     rid = either (error . ($ "")) id . decodeBase16RouterID $
             B.replicate 40 'A'
 

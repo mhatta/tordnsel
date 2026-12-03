@@ -513,7 +513,7 @@ handleRequest conf now ns peerAddr localAddr req
           [ (B.pack "query", JString $ B.pack "list")
           , (B.pack "ip", showAddr qAddr)
           , (B.pack "list", JString name)
-          , (B.pack "listed", JBool $ listed qAddr (DestAnyOf pats)) ]
+          , (B.pack "listed", JBool $ listed qAddr (listDestination name pats)) ]
     route "/api/v1/lists" = jsonResponse cacheLong $ JObject
       [ (name, JArray [JString . B.pack $ showAddrPortPattern p | p <- pats])
       | (name,pats) <- M.toAscList lists ]

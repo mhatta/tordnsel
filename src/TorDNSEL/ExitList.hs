@@ -39,6 +39,9 @@ module TorDNSEL.ExitList (
   , ListName
   , NamedLists
   , parseNamedList
+  , listKey
+  , listDestination
+  , withListHits
   , maxListPrefix
 
   -- * Queries
@@ -59,7 +62,7 @@ import Data.ByteString (ByteString)
 import Data.Char (isAlphaNum, toLower)
 import qualified Data.Map as M
 import Data.Map (Map)
-import Data.Maybe (mapMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import qualified Data.Set as S
 import Data.Time.Clock.POSIX (POSIXTime)
 import Data.Word (Word32)
@@ -67,7 +70,8 @@ import Network.Socket (HostAddress)
 
 import TorDNSEL.Directory
 import TorDNSEL.Directory.Internals
-  ( Rect, netRect, wholeRect, exitPolicyAcceptsSome )
+  ( Rect, netRect, wholeRect, exitPolicyAcceptsSome
+  , exitPolicyAcceptsSomeBounded, maxUndecidedRectsOnce )
 import TorDNSEL.NetworkState.Types
 import TorDNSEL.Util
 
@@ -78,6 +82,8 @@ import TorDNSEL.Util
 data Destination
   = DestAddrPort !HostAddress !Port -- ^ A single IPv4 address and port.
   | DestAnyOf ![AddrPortPattern]    -- ^ Any member of a set of patterns.
+  -- | Any member of a named list: its key ('listKey') and patterns.
+  | DestList !ByteString ![AddrPortPattern]
   | DestAny                         -- ^ Any address and port at all.
   deriving (Eq, Show)
 
@@ -148,6 +154,7 @@ policyAcceptsDestination :: Destination -> ExitPolicy -> Bool
 {-# INLINE policyAcceptsDestination #-}
 policyAcceptsDestination (DestAddrPort a p) = exitPolicyAccepts a p
 policyAcceptsDestination (DestAnyOf pats)   = policyAcceptsSome pats
+policyAcceptsDestination (DestList _ pats)  = policyAcceptsSome pats
 policyAcceptsDestination DestAny            = exitPolicyAcceptsSome [wholeRect]
 
 -- | Does an exit policy accept a connection to at least one address\/port
@@ -166,6 +173,10 @@ patternRect p = netRect (patAddress p) (patMask p)
 descriptorAcceptsDestination :: Destination -> Descriptor -> Bool
 {-# INLINE descriptorAcceptsDestination #-}
 descriptorAcceptsDestination DestAny d = descExitsAnywhere d
+descriptorAcceptsDestination dest@(DestList key _) d =
+  case M.lookup key (descListHits d) of
+    Just hit -> hit
+    Nothing  -> policyAcceptsDestination dest (descExitPolicy d)
 descriptorAcceptsDestination dest    d = policyAcceptsDestination dest
                                            (descExitPolicy d)
 
@@ -199,6 +210,33 @@ parseNamedList line = case B.words line of
     validName n = not (B.null n) && B.length n <= 63 &&
                   B.all (\c -> isAlphaNum c || c == '-') n &&
                   B.head n /= '-' && B.last n /= '-'
+
+-- | What identifies a named list's answers in 'descListHits': its name and
+-- its patterns, so that an answer worked out for a list is never used for
+-- another list of the same name (between a reconfiguration's reaching the
+-- servers and its reaching the network state manager).
+listKey :: ListName -> [AddrPortPattern] -> ByteString
+listKey name pats = B.unwords (name : map (B.pack . showAddrPortPattern) pats)
+
+-- | The destination of a query about a named list.
+listDestination :: ListName -> [AddrPortPattern] -> Destination
+listDestination name pats = DestList (listKey name pats) pats
+
+-- | Work out, for each named list, whether the descriptor's exit policy
+-- accepts connections somewhere in it, and keep the answers with the
+-- descriptor ('descListHits'), so that list queries needn't. Done once per
+-- descriptor (and again when the lists change), so it may take as much work
+-- as 'descExitsAnywhere' does; past that, the policy counts as accepting.
+withListHits :: NamedLists -> Descriptor -> Descriptor
+withListHits lists d = hits `seq` d { descListHits = hits }
+  where
+    hits = M.fromList
+      [ (listKey name pats, hit)
+      | (name, pats) <- M.toList lists
+      , let hit = fromMaybe True $ exitPolicyAcceptsSomeBounded
+                    maxUndecidedRectsOnce (map patternRect pats)
+                    (descExitPolicy d)
+      , hit `seq` True ]
 
 --------------------------------------------------------------------------------
 -- Queries

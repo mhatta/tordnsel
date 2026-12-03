@@ -64,7 +64,7 @@ module TorDNSEL.NetworkState.Internals (
 
 import Prelude hiding (log)
 import Control.Arrow ((&&&))
-import Control.Monad (liftM2, when)
+import Control.Monad (forM_, liftM2, when)
 import Control.Monad.Fix (fix)
 import Control.Monad.State.Strict
   (StateT, runStateT, execStateT, get, gets, put, MonadIO, liftIO)
@@ -90,6 +90,7 @@ import System.Timeout (timeout)
 import TorDNSEL.Control.Concurrent.Link
 import TorDNSEL.Control.Concurrent.Util
 import TorDNSEL.Directory
+import TorDNSEL.ExitList (NamedLists, withListHits)
 import TorDNSEL.ExitTest.Initiator
 import TorDNSEL.ExitTest.Request
 import TorDNSEL.ExitTest.Server
@@ -124,7 +125,10 @@ data NetworkStateManagerConfig = NetworkStateManagerConfig
     -- authentication.
     nsmcfRandom           :: !Handle,
     -- | The exit test configuration, if exit tests are enabled.
-    nsmcfExitTestConfig   :: !(Maybe ExitTestConfig) } deriving Eq
+    nsmcfExitTestConfig   :: !(Maybe ExitTestConfig),
+    -- | The operator's exit lists, whose answers we work out for every
+    -- descriptor as it arrives ('withListHits').
+    nsmcfExitLists        :: !NamedLists } deriving Eq
 
 -- | The exit test configuration.
 data ExitTestConfig = ExitTestConfig
@@ -233,8 +237,14 @@ terminateNetworkStateManager mbWait (NetworkStateManager send tid) =
 handleMessage
   :: NetworkStateManager -> NetworkStateManagerConfig -> ManagerMessage
   -> StateT ManagerState IO NetworkStateManagerConfig
-handleMessage _net conf (NewDescriptors ds) = do
+handleMessage _net conf (NewDescriptors ds0) = do
   now <- liftIO getCurrentTime
+  -- Work out the answers to list queries here, once per descriptor, rather
+  -- than in the threads answering queries, every time.
+  let ds = map (withListHits (nsmcfExitLists conf)) ds0
+  forM_ ds $ \d -> when (descPolicyTooComplex d) $
+    log Warn "The exit policy of router " (descRouterID d) " is too complex \
+             \to evaluate exactly; counting it as an exit."
   networkState' <- gets $ \s -> L.foldl' (newDescriptor now) (networkState s) ds
   modifyNetworkState networkState'
   mbTestState <- gets exitTestState
@@ -368,6 +378,14 @@ handleMessage net conf (Reconfigure reconf signal)
                 (\c -> c { stcfStateDir = nsmcfStateDir newConf })
                 (storageManager testState)
           | otherwise -> terminateExitTests testState
+      when (nsmcfExitLists conf /= nsmcfExitLists newConf) $ do
+        log Info "Exit lists changed; working out their answers again."
+        let rehit r = r { rtrDescriptor = withListHits (nsmcfExitLists newConf)
+                                            `fmap` rtrDescriptor r }
+        ns <- gets networkState
+        let routers' = M.map rehit (nsRouters ns)
+        M.foldl' (\() r -> rtrDescriptor r `seq` ()) () routers' `seq`
+          modifyNetworkState ns { nsRouters = routers' }
       liftIO signal
       return newConf
   where newConf = reconf conf

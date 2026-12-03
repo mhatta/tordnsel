@@ -501,7 +501,8 @@ testAddress = 0x7f000002
 queryDestination
   :: NamedLists -> Maybe HostAddress -> ExitListQuery -> Maybe Destination
 queryDestination _ _ (IPPort _ dAddr dPort) = Just $ DestAddrPort dAddr dPort
-queryDestination lists _ (IPList _ name)  = DestAnyOf `fmap` M.lookup name lists
+queryDestination lists _ (IPList _ name)  =
+  listDestination name `fmap` M.lookup name lists
 queryDestination _ _ (IPExit _)           = Just anyDestination
 queryDestination _ me (IPMe _ dPort)      = (`DestAddrPort` dPort) `fmap` me
 

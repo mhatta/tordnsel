@@ -610,7 +610,8 @@ initializeNetworkStateManager static exitTestConfig conf = do
     , nsmcfTorControlPasswd = cfTorControlPassword conf
     , nsmcfStateDir = cfStateDirectory conf
     , nsmcfRandom = randomHandle static
-    , nsmcfExitTestConfig = exitTestConfig `fmap` cfTestConfig conf }
+    , nsmcfExitTestConfig = exitTestConfig `fmap` cfTestConfig conf
+    , nsmcfExitLists = cfExitLists conf }
 
 -- | Reconfigure the logger if it's running, or attempt to restart it if it's
 -- not running, given the new config.
@@ -652,7 +653,8 @@ reconfigureListenersAndNetworkStateManager static conf errorRespond = do
                     , nsmcfStateDir = cfStateDirectory conf
                     , nsmcfExitTestConfig =
                         mkExitTestConfig static newListenerMap conf
-                          `fmap` cfTestConfig conf })
+                          `fmap` cfTestConfig conf
+                    , nsmcfExitLists = cfExitLists conf })
            (networkStateManager s)
   case r of
     Left e -> do

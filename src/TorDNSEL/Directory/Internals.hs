@@ -47,6 +47,7 @@ module TorDNSEL.Directory.Internals (
   , exitPolicyAcceptsSome
   , isPrefixMask
   , exitPolicyAcceptsSome'
+  , exitPolicyAcceptsSomeBounded
   , Rect(..)
   , netRect
   , wholeRect
@@ -65,6 +66,9 @@ import Data.Bits ((.|.), (.&.), complement, shiftL, shiftR)
 import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString as W
 import Data.ByteString (ByteString)
+import Data.Map (Map)
+import qualified Data.Map as M
+import Data.Maybe (fromMaybe, isNothing)
 import Data.Time (UTCTime)
 import Data.Time.Clock.POSIX
   (POSIXTime, utcTimeToPOSIXSeconds, posixSecondsToUTCTime)
@@ -91,7 +95,16 @@ data Descriptor = Desc
     -- all? Every \"exit\" query asks, so it's worked out once, when the
     -- descriptor is parsed (in the thread talking to Tor, not one answering
     -- queries), and kept with it.
-    descExitsAnywhere :: !Bool }
+    descExitsAnywhere :: !Bool,
+    -- | Was the exit policy too complex to work that out exactly (so that
+    -- 'descExitsAnywhere' is 'True' to be safe)?
+    descPolicyTooComplex :: !Bool,
+    -- | Does the exit policy accept connections somewhere in each of the
+    -- operator's exit lists? Keyed by the list's name and patterns (see
+    -- 'TorDNSEL.ExitList.listKey'), and filled in by the network state
+    -- manager, which knows the lists, when the descriptor arrives or the
+    -- lists change. A list missing here is worked out when asked.
+    descListHits :: !(Map ByteString Bool) }
 
 instance Show Descriptor where
   showsPrec _ d = cat (descRouterID d) ' ' (inet_htoa $ descListenAddr d) ' '
@@ -104,8 +117,10 @@ instance Show Descriptor where
 -- policy short of one built to defeat it.
 mkDescriptor :: HostAddress -> POSIXTime -> RouterID -> ExitPolicy -> Descriptor
 mkDescriptor addr time rid policy =
-  Desc addr time rid policy
-       (exitPolicyAcceptsSome' maxUndecidedRectsOnce [wholeRect] policy)
+  Desc addr time rid policy (fromMaybe True anywhere) (isNothing anywhere)
+       M.empty
+  where anywhere = exitPolicyAcceptsSomeBounded maxUndecidedRectsOnce
+                                                [wholeRect] policy
 
 -- | Parse a router descriptor. Return the result or 'throwError' in the monad
 -- if the format is invalid.
@@ -391,21 +406,27 @@ exitPolicyAcceptsSome = exitPolicyAcceptsSome' maxUndecidedRects
 
 -- | 'exitPolicyAcceptsSome', giving up past the given number of rectangles.
 exitPolicyAcceptsSome' :: Int -> [Rect] -> ExitPolicy -> Bool
-exitPolicyAcceptsSome' maxRects = go
+exitPolicyAcceptsSome' maxRects rects =
+  fromMaybe True . exitPolicyAcceptsSomeBounded maxRects rects
+
+-- | Does an exit policy accept a connection to at least one address\/port in
+-- the given rectangles? 'Nothing' if we gave up, the undecided part of the
+-- space needing more than the given number of rectangles.
+exitPolicyAcceptsSomeBounded :: Int -> [Rect] -> ExitPolicy -> Maybe Bool
+exitPolicyAcceptsSomeBounded maxRects = go
   where
-    go [] _ = False
-    go _ [] = True
+    go [] _ = Just False
+    go _ [] = Just True
     go undecided (r:rs)
-      | ruleType r == Accept = any (overlaps rect) undecided || go undecided rs
+      | ruleType r == Accept = if any (overlaps rect) undecided
+                                 then Just True else go undecided rs
       -- A reject rule whose mask isn't a prefix (Tor allows only prefixes,
       -- but we may be handed anything) doesn't cover a rectangle, so we
       -- can't subtract one. Ignore the rule: that may count a policy as
       -- accepting where it doesn't, which lists the relay (the safe side),
       -- but never the other way round, which would hide an exit.
       | not (isPrefixMask (ruleMask r)) = go undecided rs
-      | otherwise = case boundedSubtract maxRects undecided of
-          Just undecided' -> go undecided' rs
-          Nothing         -> True
+      | otherwise = boundedSubtract maxRects undecided >>= \u -> go u rs
       where
         rect = ruleRect r
         -- Subtract the rule's rectangle from every undecided rectangle,
@@ -424,8 +445,8 @@ maxUndecidedRects = 256
 
 -- | The most rectangles we keep track of working out 'descExitsAnywhere',
 -- once per descriptor: enough for policies rejecting tens of separate
--- networks and hundreds of separate ports, and still well under a second for the worst policy a
--- descriptor can hold.
+-- networks and hundreds of separate ports, and still well under a second
+-- for the worst policy a descriptor can hold.
 maxUndecidedRectsOnce :: Int
 maxUndecidedRectsOnce = 8192
 
