@@ -30,10 +30,40 @@ import TorDNSEL.Fixtures
 import TorDNSEL.Util
 import TorDNSEL.Statistics.Internals (Stats(..), renderMetrics)
 import TorDNSEL.Web.Internals
+import TorDNSEL.NetworkState.Types (NetworkState(..), emptyNetworkState)
 
 tests :: Test
 tests = TestList [ requests, json, TestCase endpoints, TestCase limits
-                 , TestCase terminateAfterRequest ]
+                 , TestCase terminateAfterRequest, TestCase bulkCaching ]
+
+-- | The bulk lists are kept for a while, for as long as the network state
+-- stays the same; and only those are.
+bulkCaching :: IO ()
+bulkCaching = do
+  let req path = maybe (error "bad request") id . parseRequest $
+                   B.concat [B.pack "GET ", B.pack path, B.pack " HTTP/1.0"]
+      bulk = req "/torbulkexitlist"
+      answer body = Response 200 (B.pack "OK") [] (B.pack body) False
+      ns1 = emptyNetworkState
+      ns2 = emptyNetworkState { nsAddrs = M.singleton 1 mempty }
+  True  @=? cacheable bulk
+  True  @=? cacheable (req "/exit-addresses")
+  False @=? cacheable (req "/torbulkexitlist?ip=1.2.3.4&port=80")
+  False @=? cacheable (req "/api/v1/exit?ip=1.2.3.4")
+  r1 <- cachedResponse 1000 ns1 bulk (answer "first")
+  -- the same state, soon after: the kept answer
+  r2 <- cachedResponse 1010 ns1 bulk (answer "second")
+  -- a new state: a new answer
+  r3 <- cachedResponse 1020 ns2 bulk (answer "third")
+  -- the same state, but too long after: a new answer
+  r4 <- cachedResponse (1020 + bulkCacheTTL) ns2 bulk (answer "fourth")
+  map (B.unpack . respBody) [r1, r2, r3, r4] @?=
+    ["first", "first", "third", "fourth"]
+  -- HEAD gets the kept answer without its body
+  let headReq = maybe (error "bad request") id $
+                  parseRequest (B.pack "HEAD /torbulkexitlist HTTP/1.0")
+  r5 <- cachedResponse (1021 + bulkCacheTTL) ns2 headReq (answer "fifth")
+  (B.pack "fourth", True) @=? (respBody r5, respHead r5)
 
 -- | One client can't take all the handlers, and must send its request
 -- promptly.
