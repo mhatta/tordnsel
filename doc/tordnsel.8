@@ -1,4 +1,4 @@
-.TH TORDNSEL 8 "16 November 2026" "TORDNSEL 0.4.1"
+.TH TORDNSEL 8 "4 December 2026" "TORDNSEL 0.4.2"
 
 .SH NAME
 tordnsel \- an active-testing, DNS-based list of Tor exit IP addresses
@@ -30,8 +30,10 @@ each time it publishes a new descriptor.
 .PP
 Each test carries a random cookie, which is accepted once. An exit sees the
 cookie, so a malicious exit can still answer a test from an address of its
-choosing; to bound what it can make \fBtordnsel\fR list, at most 16 tested
-addresses are kept per exit, each for 24 hours.
+choosing, including one that isn't its own but from which it can make
+connections (an open proxy, say); to bound what it can make \fBtordnsel\fR
+list, at most 16 tested addresses are kept per exit, each for 24 hours, and
+tests show at most 32 relays exiting from any one address.
 
 .SH DNS INTERFACE
 Assume \fBZoneOfAuthority\fR is "exitlist.example.com". Addresses in query

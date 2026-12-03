@@ -45,6 +45,12 @@ See [ChangeLog](ChangeLog).
   exit policy evaluation costs, web connection limits, reconfigure socket)
 - [x] Debian packaging (tordnsel on Salsa)
 
+## Done in 0.4.2
+
+- [x] fixes for the problems found in an audit of 0.4.1 (list queries'
+  cost, masks that aren't prefixes, bulk lists worked out per request)
+- [x] metrics for complex exit policies and relays per exit address
+
 ## Still to do
 
 - [ ] IPv6
@@ -52,6 +58,11 @@ See [ChangeLog](ChangeLog).
     `ipv6-policy` summaries; IPv6 exit tests need an IPv6 test listener)
   - [ ] accept nibble-format IPv6 addresses in queries (RFC 5782)
   - [ ] "me" queries and `/api/ip` from IPv6 hosts
+- [ ] answer queries from an index worked out when the network state
+  changes, rather than by computing per query
+- [ ] stop exit tests from listing addresses that aren't the exit's own
+  (corroborate addresses seen only in tests; tell them apart from
+  descriptors' addresses in answers; let the operator exclude addresses)
 - [ ] persist the network state (not only exit test results) across restarts,
   so that answers are available before Tor has delivered all descriptors
 - [ ] don't trust the local running environment to be sane or safe

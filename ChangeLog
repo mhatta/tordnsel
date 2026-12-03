@@ -1,3 +1,38 @@
+0.4.2 - 2026-12-04
+  o Security (from an audit of 0.4.1):
+    - List queries ("list" over DNS, /api/v1/list) worked out, for every
+      relay exiting from the address and on every query, whether its
+      exit policy accepts anything in the list. A policy built to stay
+      just under 0.4.1's bound took about 6.5 ms, and exit tests let one
+      operator have any number of relays exit from one address, so a
+      list query could take as long as that operator liked while DNS
+      over UDP answered nothing. Every list's answer is now worked out
+      once per descriptor, when it arrives (and again for every
+      descriptor when the lists change), and queries look it up.
+    - Exit tests now show at most 32 relays exiting from one address. A
+      test's address is wherever its cookie comes from, which a
+      malicious exit can choose. A relay already listed at the address
+      (say, because its descriptor advertises it) is never refused.
+    - An exit policy rule whose mask isn't a prefix (like 0.0.0.1)
+      could make a policy that accepts connections count as accepting
+      none, hiding its relay. Tor refuses such masks, so this couldn't
+      happen with descriptors from Tor. Such reject rules are now
+      ignored when working out whether a policy accepts anything, which
+      can only err on the side of listing.
+
+  o Other:
+    - /exit-addresses and /torbulkexitlist without parameters are kept
+      for up to 60 seconds while the network state stays the same,
+      rather than worked out for every request.
+    - New metrics: tordnsel_complex_exit_policies (relays whose exit
+      policies are too complex to evaluate exactly, listed as exits to
+      be safe; each also gets a warning in the log) and
+      tordnsel_max_relays_per_exit_address.
+    - Tor controller: data lines Tor escaped by doubling a leading "."
+      are unescaped.
+    - Property tests check the evaluation of exit policies against
+      checking every destination at which the answer can change.
+
 0.4.1 - 2026-11-16
   o Security (from an audit of 0.4.0):
     - DNS: decoding a message could take time quadratic in its size: a
