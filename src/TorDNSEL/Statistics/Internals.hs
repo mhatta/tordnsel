@@ -41,6 +41,7 @@ import System.Timeout
 import TorDNSEL.Control.Concurrent.Link
 import TorDNSEL.Control.Concurrent.Util
 import TorDNSEL.DNS.Server
+import TorDNSEL.Directory (Descriptor(..))
 import TorDNSEL.ExitList
 import TorDNSEL.NetworkState (readNetworkState)
 import TorDNSEL.NetworkState.Types
@@ -256,6 +257,14 @@ renderMetrics version s start now ns = B.pack . unlines $ concat
       "Exit addresses found by our exit tests."
       [("", sum [ fromIntegral (M.size (tstAddresses t))
                 | r <- M.elems routers, Just t <- [rtrTestResults r] ])]
+  , metric "tordnsel_complex_exit_policies" "gauge"
+      "Relays whose exit policy is too complex to evaluate exactly, and \
+      \which are counted as exits to be safe."
+      [("", count descPolicyTooComplex)]
+  , metric "tordnsel_max_relays_per_exit_address" "gauge"
+      "The most relays exiting from any one address."
+      [("", fromIntegral . maximum . (0 :) . map S.size . M.elems $
+              nsAddrs ns)]
   ]
   where
     routers = nsRouters ns

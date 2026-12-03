@@ -291,7 +291,11 @@ endpoints = do
     -- 10.0.0.11 and 10.0.0.99 (tested) for ridA, 10.0.0.13 for ridC
     , "tordnsel_exit_addresses 3"
     , "tordnsel_tested_exit_addresses 1"
+    , "tordnsel_complex_exit_policies 0"
     , "# TYPE tordnsel_dns_responses_total counter" ]
+  -- one address per router in the fixture
+  any ("tordnsel_max_relays_per_exit_address " `B.isPrefixOf`) (B.lines text)
+    @? "missing: tordnsel_max_relays_per_exit_address"
   where
     lists = M.fromList
       [("examplenet", [AddrPortPattern (ip "198.51.100.0") 0xffffff00

@@ -263,7 +263,9 @@ Serve Prometheus metrics at /metrics on the HTTP interface to clients at these
 IPv4 addresses or networks, or IPv6 addresses (behind a trusted proxy, the
 client is the one in X-Forwarded-For). Others get "404 Not Found". The metrics
 are the counters of the statistics socket, plus the number of known, running
-and exit relays, of exit addresses listed and of addresses found by exit tests.
+and exit relays, of exit addresses listed and of addresses found by exit tests,
+of relays whose exit policies are too complex to evaluate exactly (and which
+are listed as exits to be safe), and the most relays exiting from one address.
 May be given more than once. (Default: none, no metrics)
 .TP
 \fBHTTPTrustedProxy \fR\fIADDRESS\fR[\fB/\fR\fIBITS\fR] ...\fP
