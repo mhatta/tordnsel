@@ -15,16 +15,21 @@ module TorDNSEL.ExitList.Tests (tests) where
 import qualified Data.ByteString.Char8 as B
 import Data.Either (isLeft)
 import qualified Data.Map as M
+import qualified Data.Set as S
 import Network.Socket (HostAddress)
 import Test.HUnit (Test(..), (@=?), (@?))
 
 import TorDNSEL.Directory.Internals
 import TorDNSEL.Document
 import TorDNSEL.ExitList
+import TorDNSEL.NetworkState.Internals
+  (maxRoutersPerTestedAddress, roomAtAddress)
+import TorDNSEL.NetworkState.Types
 import TorDNSEL.Util
 
 tests :: Test
-tests = TestList [patterns, namedLists, someAccepted, boundedWork, listHits]
+tests = TestList [ patterns, namedLists, someAccepted, boundedWork, listHits
+                 , routersPerAddress ]
 
 patterns :: Test
 patterns = TestList . map TestCase $
@@ -159,6 +164,24 @@ listHits = TestList . map TestCase $
     n = mkDescriptor 0 0 rid [Rule Reject 0 0 0 65535]
     rid = either (error . ($ "")) id . decodeBase16RouterID $
             B.replicate 40 'A'
+
+-- | Exit tests may show at most 'maxRoutersPerTestedAddress' routers exiting
+-- from one address; a router already there is never refused.
+routersPerAddress :: Test
+routersPerAddress = TestList . map TestCase $
+  [ True  @=? roomAtAddress (at (n - 1)) (ridN n) addr
+  , False @=? roomAtAddress (at n) (ridN (n + 1)) addr
+  , True  @=? roomAtAddress (at n) (ridN 1) addr
+  , True  @=? roomAtAddress (at n) (ridN (n + 1)) (addr + 1) ]
+  where
+    n = maxRoutersPerTestedAddress
+    addr = 0x0a000001
+    at k = emptyNetworkState
+             { nsAddrs = M.singleton addr (S.fromList (map ridN [1 .. k])) }
+    ridN :: Int -> RouterID
+    ridN i = either (error . ($ "")) id . decodeBase16RouterID . B.pack $
+               replicate (40 - length h) '0' ++ h
+      where h = show i
 
 isErr :: Either ShowS a -> Bool
 isErr = isLeft

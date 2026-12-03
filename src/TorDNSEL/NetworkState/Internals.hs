@@ -53,6 +53,8 @@ module TorDNSEL.NetworkState.Internals (
   , acceptTestedAddress
   , takeCookie
   , maxTestedAddresses
+  , maxRoutersPerTestedAddress
+  , roomAtAddress
   , keepLatestAddresses
   , newDescriptor
   , newRouterStatus
@@ -311,7 +313,8 @@ handleMessage _net conf (NewExitAddress tested cookie address) = do
         (Just (rid,published,port), cookies') -> do
           modify' $ \s -> s { exitTestState = Just $! testState
                                                  { cookies = cookies' } }
-          mbRouter <- gets (M.lookup rid . nsRouters . networkState)
+          ns <- gets networkState
+          let mbRouter = M.lookup rid (nsRouters ns)
           case mbRouter of
             Nothing -> log Info "Received cookie for unrecognized router " rid
                                 "; discarding."
@@ -321,6 +324,11 @@ handleMessage _net conf (NewExitAddress tested cookie address) = do
                        " accepted from " (inet_htoa address) ", but the router \
                        \already has " maxTestedAddresses " tested exit \
                        \addresses; ignoring this one."
+             | not (roomAtAddress ns rid address) ->
+              log Warn "Exit test through router " rid " port " port
+                       " accepted from " (inet_htoa address) ", but "
+                       maxRoutersPerTestedAddress " routers already exit \
+                       \from that address; ignoring this one."
              | otherwise -> do
               log Info "Exit test through router " rid " port " port
                       " accepted from " (inet_htoa address) '.'
@@ -720,6 +728,26 @@ acceptTestedAddress router addr = case rtrTestResults router of
   Nothing -> True
   Just test -> addr `M.member` tstAddresses test ||
                M.size (tstAddresses test) < maxTestedAddresses
+
+-- | The most routers we let exit tests show exiting from one address. A
+-- router already listed at the address (say, because its descriptor
+-- advertises it) is never refused.
+--
+-- An exit test's address is wherever its cookie comes from, so an exit
+-- could hand the cookie to another host to deliver. Without a limit, the
+-- operator of many relays could have all of them exit from one address,
+-- making it look like a busy exit, and every query about it the work of
+-- all of them.
+maxRoutersPerTestedAddress :: Int
+maxRoutersPerTestedAddress = 32
+
+-- | Is there room for this router at this address, as an exit address found
+-- by a test? Yes if it's already there, or fewer than
+-- 'maxRoutersPerTestedAddress' routers are.
+roomAtAddress :: NetworkState -> RouterID -> HostAddress -> Bool
+roomAtAddress ns rid addr = case M.lookup addr (nsAddrs ns) of
+  Nothing   -> True
+  Just rids -> rid `S.member` rids || S.size rids < maxRoutersPerTestedAddress
 
 -- | Update the network state with the results of an exit test. Return the
 -- updated router information.
