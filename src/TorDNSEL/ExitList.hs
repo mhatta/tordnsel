@@ -32,6 +32,7 @@ module TorDNSEL.ExitList (
   , showAddrPortPattern
   , policyAcceptsDestination
   , policyAcceptsSome
+  , patternRect
   , descriptorAcceptsDestination
 
   -- * Named lists

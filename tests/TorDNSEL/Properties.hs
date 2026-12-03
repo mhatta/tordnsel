@@ -38,6 +38,11 @@ import Network.Socket
   (socketPair, Family(AF_UNIX), SocketType(Stream), socketToHandle)
 import System.IO (IOMode(ReadWriteMode), hClose)
 import TorDNSEL.Util (Port(..), htonl)
+import TorDNSEL.Directory.Internals
+  ( Rule(..), RuleType(..), ExitPolicy, exitPolicyAccepts
+  , exitPolicyAcceptsSome', wholeRect )
+import TorDNSEL.ExitList (AddrPortPattern(..), patternRect)
+import Network.Socket (HostAddress)
 
 tests :: Test
 tests = TestList
@@ -51,7 +56,13 @@ tests = TestList
   , prop "AUTHCHALLENGE replies: parsing is total" authChallenge
   , prop "HTTP requests: parsing is total" httpRequests
   , prop "exit test requests: reading them doesn't crash" exitTestRequests
-  , prop "the rate limiter allows at most rate*(1+t) queries" rateBound ]
+  , prop "the rate limiter allows at most rate*(1+t) queries" rateBound
+  , prop "a policy accepts somewhere iff some destination is accepted"
+         policyAnywhere
+  , prop "a policy accepts within patterns iff some destination there is"
+         policyWithin
+  , prop "with any masks, a policy accepting somewhere is never missed"
+         policyAnyMasks ]
 
 -- | Turn a property into a test case.
 prop :: Testable p => String -> p -> Test
@@ -301,3 +312,101 @@ rateBound =
         elapsed = if null times then 0 else last times - head times
         bound = fromIntegral rate * (1 + realToFrac elapsed) :: Double
     in counterexample (show (n, bound)) $ fromIntegral n <= bound + 1e-9
+
+
+--------------------------------------------------------------------------------
+-- Exit policies
+
+-- | Small policies whose rules overlap a lot: networks near a few addresses,
+-- port ranges among the first few ports or all of them.
+smallPolicy :: Gen ExitPolicy
+smallPolicy = do
+  n <- choose (0, 8)
+  rules <- replicateM n rule
+  end <- elements [[], [Rule Accept 0 0 0 65535], [Rule Reject 0 0 0 65535]]
+  return (rules ++ end)
+  where
+    rule = do
+      typ <- elements [Accept, Reject]
+      (addr, mask) <- net
+      (b, e) <- ports
+      return (Rule typ addr mask b e)
+
+net :: Gen (HostAddress, HostAddress)
+net = do
+  base <- elements [0, 0x0a000000, 0x0a000004, 0x7f000001, 0xffffffff]
+  off <- choose (0, 7)
+  bits <- elements [0, 8, 24, 29, 30, 31, 32]
+  let mask = if bits == 0 then 0 else 0xffffffff `Bits.shiftL` (32 - bits)
+  return ((base + off) Bits..&. mask, mask)
+
+ports :: Gen (Port, Port)
+ports = oneof [ return (0, 65535)
+              , do b <- choose (0, 6)
+                   e <- choose (b, 7)
+                   return (Port b, Port e) ]
+
+-- | Addresses and ports at which the answer of a policy can change: the
+-- edges of every rule's network and port range, and just past them.
+-- Checking every combination of these is checking every destination.
+candidates :: [(HostAddress, HostAddress, Port, Port)] -> [(HostAddress, Port)]
+candidates boxes = [ (a, p) | a <- edges addrs, p <- edges portList ]
+  where
+    addrs = concat [ [lo, hi] | (lo, hi, _, _) <- boxes ] ++ [0, maxBound]
+    portList = concat [ [b, e] | (_, _, b, e) <- boxes ] ++ [0, 65535]
+    edges :: (Bounded a, Num a, Ord a) => [a] -> [a]
+    edges xs = L.nub $ concat [ [x] ++ [x - 1 | x > minBound]
+                                    ++ [x + 1 | x < maxBound] | x <- xs ]
+
+ruleBox :: Rule -> (HostAddress, HostAddress, Port, Port)
+ruleBox r = ( ruleAddress r, ruleAddress r Bits..|. Bits.complement (ruleMask r)
+            , ruleBeginPort r, ruleEndPort r )
+
+policyAnywhere :: Property
+policyAnywhere = forAll smallPolicy $ \p ->
+  let exact = any (\(a, pt) -> exitPolicyAccepts a pt p)
+                  (candidates (map ruleBox p))
+  in counterexample (show p) $
+       exitPolicyAcceptsSome' maxBound [wholeRect] p === exact
+
+policyWithin :: Property
+policyWithin = forAll smallPolicy $ \p -> forAll (listOf1 pattern) $ \pats ->
+  let patBoxes = [ ( patAddress q
+                   , patAddress q Bits..|. Bits.complement (patMask q)
+                   , patBeginPort q, patEndPort q ) | q <- pats ]
+      inPats (a, pt) = or [ lo <= a && a <= hi && b <= pt && pt <= e
+                          | (lo, hi, b, e) <- patBoxes ]
+      exact = any (\(a, pt) -> inPats (a, pt) && exitPolicyAccepts a pt p)
+                  (candidates (map ruleBox p ++ patBoxes))
+  in counterexample (show (p, pats)) $
+       exitPolicyAcceptsSome' maxBound (map patternRect pats) p === exact
+  where
+    pattern = do
+      (addr, mask) <- net
+      (b, e) <- ports
+      return (AddrPortPattern addr mask b e)
+
+-- | Masks that aren't prefixes (which Tor doesn't allow, but we may be
+-- handed) can make us count a policy as accepting where it doesn't; never the
+-- other way round.
+policyAnyMasks :: Property
+policyAnyMasks = forAll (listOf1 rule) $ \p ->
+  let exact = any (\(a, pt) -> exitPolicyAccepts a pt p)
+                  (candidatesAnyMask p)
+  in counterexample (show p) $
+       exact ==> exitPolicyAcceptsSome' maxBound [wholeRect] p
+  where
+    rule = do
+      typ <- elements [Accept, Reject]
+      mask <- elements [0, 0xffffffff, 0xffffff00, 1, 2, 0xff00ff00, 0x80000001]
+      addr <- (Bits..&. mask) <$> elements [0, 1, 2, 3, 0x0a000001, 0xffffffff]
+      (b, e) <- ports
+      return (Rule typ addr mask b e)
+    -- With masks that aren't prefixes, a rule's matches aren't an interval,
+    -- so check every address made of the bits the rules care about.
+    candidatesAnyMask p =
+      [ (a, pt) | a <- L.nub ([0, 1, 2, 3, 0x0a000001, maxBound] ++
+                              [ ruleAddress r | r <- p ] ++
+                              [ ruleAddress r Bits..|. Bits.complement (ruleMask r)
+                              | r <- p ])
+                , pt <- [0 .. 8] ++ [65535] ]

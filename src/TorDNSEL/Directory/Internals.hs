@@ -45,6 +45,7 @@ module TorDNSEL.Directory.Internals (
   , parseExitPolicy
   , exitPolicyAccepts
   , exitPolicyAcceptsSome
+  , isPrefixMask
   , exitPolicyAcceptsSome'
   , Rect(..)
   , netRect
@@ -363,6 +364,10 @@ exitPolicyAccepts addr port exitPolicy
     matches r = addr .&. ruleMask r == ruleAddress r &&
                 ruleBeginPort r <= port && port <= ruleEndPort r
 
+-- | Is a netmask a prefix: some ones, then only zeroes?
+isPrefixMask :: Word32 -> Bool
+isPrefixMask m = complement m .&. (complement m + 1) == 0
+
 -- | Does an exit policy accept a connection to at least one address\/port in
 -- the given rectangles?
 --
@@ -392,6 +397,12 @@ exitPolicyAcceptsSome' maxRects = go
     go _ [] = True
     go undecided (r:rs)
       | ruleType r == Accept = any (overlaps rect) undecided || go undecided rs
+      -- A reject rule whose mask isn't a prefix (Tor allows only prefixes,
+      -- but we may be handed anything) doesn't cover a rectangle, so we
+      -- can't subtract one. Ignore the rule: that may count a policy as
+      -- accepting where it doesn't, which lists the relay (the safe side),
+      -- but never the other way round, which would hide an exit.
+      | not (isPrefixMask (ruleMask r)) = go undecided rs
       | otherwise = case boundedSubtract maxRects undecided of
           Just undecided' -> go undecided' rs
           Nothing         -> True
@@ -431,8 +442,9 @@ ruleRect r = netRect (ruleAddress r) (ruleMask r)
                      (fromIntegral $ ruleBeginPort r)
                      (fromIntegral $ ruleEndPort r)
 
--- | The rectangle of a network and a port range. Masks are assumed to be
--- contiguous prefixes, which is all Tor emits.
+-- | The rectangle of a network and a port range. For a mask that isn't a
+-- prefix, it's the smallest rectangle holding every address the network
+-- matches (which also holds others).
 netRect :: Word32 -> Word32 -> Int -> Int -> Rect
 netRect addr mask = Rect lo (lo .|. complement mask)
   where lo = addr .&. mask
