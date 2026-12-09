@@ -1,3 +1,28 @@
+0.5.0 - 2026-12-09
+  o New:
+    - ExitTestIgnoreAddress ADDRESS[/BITS] (any number of times): ignore
+      exit tests showing a relay exiting from these addresses, and forget
+      such results already kept. An exit can answer a test from any
+      address it can make connections from (an open proxy, a host behind
+      carrier-grade NAT); this keeps such addresses out of the list. A
+      relay is still listed at the address its descriptor advertises.
+    - RequireRunningFlag True: list a relay only while the latest
+      consensus says it's running, rather than while its descriptor is
+      less than 48 hours old. (Default: False, as before.)
+    - /api/v1/exit gives, for each relay, where the address comes from:
+      "descriptor" or "exit-test" (field "relays"; "fingerprints" stays).
+
+  o Robustness:
+    - DNS over UDP is answered by four workers fed from a queue by one
+      receiving thread, rather than by one thread in turn, so that a slow
+      query doesn't hold up every query behind it. Up to 1024 datagrams
+      wait; more are dropped. A handler failing on one query no longer
+      stops the server.
+
+  o Upgrading:
+    - No configuration changes are needed. Consider ExitTestIgnoreAddress
+      for addresses you know many people share.
+
 0.4.2 - 2026-12-04
   o Security (from an audit of 0.4.1):
     - List queries ("list" over DNS, /api/v1/list) worked out, for every

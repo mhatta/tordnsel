@@ -51,6 +51,14 @@ See [ChangeLog](ChangeLog).
   cost, masks that aren't prefixes, bulk lists worked out per request)
 - [x] metrics for complex exit policies and relays per exit address
 
+## Done in 0.5.0
+
+- [x] answer UDP queries with several workers
+- [x] tell descriptors' addresses from exit tests' in `/api/v1/exit`, and let
+  the operator exclude addresses from exit tests (`ExitTestIgnoreAddress`)
+- [x] optionally list only relays the consensus says are running
+  (`RequireRunningFlag`)
+
 ## Still to do
 
 - [ ] IPv6
@@ -58,11 +66,10 @@ See [ChangeLog](ChangeLog).
     `ipv6-policy` summaries; IPv6 exit tests need an IPv6 test listener)
   - [ ] accept nibble-format IPv6 addresses in queries (RFC 5782)
   - [ ] "me" queries and `/api/ip` from IPv6 hosts
-- [ ] answer queries from an index worked out when the network state
-  changes, rather than by computing per query
 - [ ] stop exit tests from listing addresses that aren't the exit's own
-  (corroborate addresses seen only in tests; tell them apart from
-  descriptors' addresses in answers; let the operator exclude addresses)
+  (an exit chooses where a test is answered from, so this needs more than
+  seeing an address twice; until then, `ExitTestIgnoreAddress` and the
+  sources in `/api/v1/exit`)
 - [ ] persist the network state (not only exit test results) across restarts,
   so that answers are available before Tor has delivered all descriptors
 - [ ] don't trust the local running environment to be sane or safe
