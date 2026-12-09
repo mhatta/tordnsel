@@ -60,6 +60,8 @@ module TorDNSEL.NetworkState.Internals (
   , newRouterStatus
   , newConsensus
   , expireOldInfo
+  , forgetTestedAddresses
+  , ignoredAddress
   , insertAddress
   , deleteAddress
   ) where
@@ -91,6 +93,7 @@ import System.Timeout (timeout)
 
 import TorDNSEL.Control.Concurrent.Link
 import TorDNSEL.Control.Concurrent.Util
+import TorDNSEL.AddressPattern (AddressPattern, HostAddressAny(..), matchesAny)
 import TorDNSEL.Directory
 import TorDNSEL.ExitList (NamedLists, withListHits)
 import TorDNSEL.ExitTest.Initiator
@@ -130,7 +133,11 @@ data NetworkStateManagerConfig = NetworkStateManagerConfig
     nsmcfExitTestConfig   :: !(Maybe ExitTestConfig),
     -- | The operator's exit lists, whose answers we work out for every
     -- descriptor as it arrives ('withListHits').
-    nsmcfExitLists        :: !NamedLists } deriving Eq
+    nsmcfExitLists        :: !NamedLists,
+    -- | Addresses that exit tests may never show a router exiting from.
+    nsmcfExitTestIgnore   :: ![AddressPattern],
+    -- | List only routers the consensus says are running.
+    nsmcfRequireRunning   :: !Bool } deriving Eq
 
 -- | The exit test configuration.
 data ExitTestConfig = ExitTestConfig
@@ -200,12 +207,14 @@ startNetworkStateManager initConf = do
     setTrapExit $ (writeChan chan .) . Exit
     net <- NetworkStateManager (writeChan chan) `fmap` myThreadId
     (controller,deadTid) <- startTorController net initConf Nothing
-    let emptyState = ManagerState emptyNetworkState controller
-                                  (S.singleton deadTid) Nothing
+    let emptyState = ManagerState
+                       emptyNetworkState
+                         { nsRequireRunning = nsmcfRequireRunning initConf }
+                       controller (S.singleton deadTid) Nothing
     initState <- case nsmcfExitTestConfig initConf of
       -- Only fork exit test threads when the controller is running.
       Just testConf | Right conn <- controller ->
-        execStateT (initializeExitTests net (nsmcfStateDir initConf) testConf)
+        execStateT (initializeExitTests net initConf testConf)
                    emptyState
           `E.onException` closeConnection conn
       _ -> return emptyState
@@ -318,6 +327,11 @@ handleMessage _net conf (NewExitAddress tested cookie address) = do
           case mbRouter of
             Nothing -> log Info "Received cookie for unrecognized router " rid
                                 "; discarding."
+            Just _
+             | ignoredAddress conf address ->
+              log Info "Exit test through router " rid " port " port
+                       " accepted from " (inet_htoa address) ", which \
+                       \ExitTestIgnoreAddress excludes; ignoring it."
             Just router
              | not (acceptTestedAddress router address) ->
               log Info "Exit test through router " rid " port " port
@@ -368,7 +382,7 @@ handleMessage net conf (Reconfigure reconf signal)
         Nothing
           | Just testConf <- nsmcfExitTestConfig newConf
           , Right _ <- torControlConn s ->
-              initializeExitTests net (nsmcfStateDir newConf) testConf >>=
+              initializeExitTests net newConf testConf >>=
                liftIO . notifyNewDirInfo (M.assocs . nsRouters $ networkState s)
           | otherwise -> return ()
         Just testState
@@ -386,6 +400,19 @@ handleMessage net conf (Reconfigure reconf signal)
                 (\c -> c { stcfStateDir = nsmcfStateDir newConf })
                 (storageManager testState)
           | otherwise -> terminateExitTests testState
+      when (nsmcfExitTestIgnore conf /= nsmcfExitTestIgnore newConf) $ do
+        ns <- gets networkState
+        let ns' = forgetTestedAddresses (ignoredAddress newConf) ns
+        when (testedAddresses ns' /= testedAddresses ns) $ do
+          log Notice "Forgetting exit test results from addresses \
+                     \ExitTestIgnoreAddress now excludes."
+          modifyNetworkState ns'
+          whenJust (exitTestState s) $ \testState ->
+            liftIO $ rebuildExitAddressStorage (nsRouters ns')
+                                               (storageManager testState)
+      when (nsmcfRequireRunning conf /= nsmcfRequireRunning newConf) $ do
+        ns <- gets networkState
+        modifyNetworkState ns { nsRequireRunning = nsmcfRequireRunning newConf }
       when (nsmcfExitLists conf /= nsmcfExitLists newConf) $ do
         log Info "Exit lists changed; working out their answers again."
         let rehit r = r { rtrDescriptor = withListHits (nsmcfExitLists newConf)
@@ -417,7 +444,7 @@ handleMessage net conf (Exit tid reason) = get >>= handleExit where
                  , deadThreads = S.insert deadTid (deadThreads s) }
         case controller of
           Right _ | Just testConf <- nsmcfExitTestConfig conf ->
-            initializeExitTests net (nsmcfStateDir conf) testConf >>=
+            initializeExitTests net conf testConf >>=
              liftIO . notifyNewDirInfo (M.assocs . nsRouters . networkState $ s)
           _ -> return ()
         return conf
@@ -640,14 +667,17 @@ initExitTestInitiatorConfig net conf = ExitTestInitiatorConfig
 -- | Enable exit testing by starting the storage manager, merging exit addresses
 -- from the store into the current network state, starting the exit test server,
 -- and starting the exit test initiator.
-initializeExitTests :: NetworkStateManager -> FilePath -> ExitTestConfig
-                    -> StateT ManagerState IO ExitTestInitiator
-initializeExitTests net stateDir conf = do
+initializeExitTests
+  :: NetworkStateManager -> NetworkStateManagerConfig -> ExitTestConfig
+  -> StateT ManagerState IO ExitTestInitiator
+initializeExitTests net nsmConf conf = do
+  let stateDir = nsmcfStateDir nsmConf
   log Info "Initializing exit tests."
   storage <- liftIO . startStorageManager $ StorageConfig stateDir
   exitAddrs <- liftIO $ readExitAddressesFromStorage storage
   now <- liftIO getCurrentTime
-  modify' $ \s -> s { networkState = expireOldInfo now .
+  modify' $ \s -> s { networkState = forgetTestedAddresses (ignoredAddress nsmConf) .
+                       expireOldInfo now .
                        mergeExitAddrsWithNetState exitAddrs . networkState $ s }
   routers <- gets (nsRouters . networkState)
   liftIO $ rebuildExitAddressStorage routers storage
@@ -680,8 +710,8 @@ terminateExitTests testState = do
 -- | Merge a list of exit addresses from the store with the network state.
 mergeExitAddrsWithNetState :: [ExitAddress] -> NetworkState -> NetworkState
 mergeExitAddrsWithNetState = flip $ L.foldl' mergeAddr where
-  mergeAddr (NetworkState addrs rtrs) (ExitAddress rid pub status exits) =
-    NetworkState addrs' (M.insert rid router' rtrs)
+  mergeAddr ns@(NetworkState addrs rtrs _) (ExitAddress rid pub status exits) =
+    ns { nsAddrs = addrs', nsRouters = M.insert rid router' rtrs }
     where
       old = M.lookup rid rtrs
       oldTests = old >>= rtrTestResults
@@ -852,6 +882,34 @@ expireOldInfo now s = s { nsAddrs = addrs'', nsRouters = routers'' }
              (M.keys $ tstAddresses test)
     maxRouterAge = 24 * 60 * 60
     maxExitTestAge = 24 * 60 * 60
+
+-- | Is this an address exit tests may not show a router exiting from
+-- (@ExitTestIgnoreAddress@)?
+ignoredAddress :: NetworkStateManagerConfig -> HostAddress -> Bool
+ignoredAddress conf addr = matchesAny (nsmcfExitTestIgnore conf) (Host4 addr)
+
+-- | Forget the addresses exit tests showed routers exiting from that match
+-- the predicate. A router's descriptor address stays, even if it matches.
+forgetTestedAddresses :: (HostAddress -> Bool) -> NetworkState -> NetworkState
+forgetTestedAddresses forget s = s { nsAddrs = addrs', nsRouters = routers' }
+  where
+    (addrs', routers') = M.mapAccumWithKey update (nsAddrs s) (nsRouters s)
+    update addrs rid r@(Router d (Just test) _ _)
+      | M.null gone = (addrs, r)
+      | otherwise   = (addrs'', r { rtrTestResults = test' })
+      where
+        (gone, kept) = M.partitionWithKey (const . forget) (tstAddresses test)
+        test' | M.null kept = Nothing
+              | otherwise   = Just $! test { tstAddresses = kept }
+        addrs'' = L.foldl' (\as a -> deleteAddress a rid as) addrs
+                    (M.keys $ maybe id (M.delete . descListenAddr) d gone)
+    update addrs _ r = (addrs, r)
+
+-- | How many addresses exit tests have shown routers exiting from.
+testedAddresses :: NetworkState -> Int
+testedAddresses ns = sum [ M.size (tstAddresses t)
+                         | r <- M.elems (nsRouters ns)
+                         , Just t <- [rtrTestResults r] ]
 
 -- | Add a new router associated with an address to the address map.
 insertAddress :: HostAddress -> RouterID -> Map HostAddress (Set RouterID)

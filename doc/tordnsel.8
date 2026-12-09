@@ -318,6 +318,15 @@ required when \fBEnableActiveTesting\fR is set to \fBTrue\fR. (Default: none)
 Make exit test connections to this IP address and these TCP ports. These should
 be publicly accessible from Tor exits. This option is only required when
 \fBEnableActiveTesting\fR is set to \fBTrue\fR. (Default: none)
+.TP
+\fBExitTestIgnoreAddress \fR\fIADDRESS\fR[\fB/\fR\fIBITS\fR] ...\fP
+Ignore exit tests showing an exit exiting from these IPv4 addresses or
+networks, and forget such results already kept (on reconfiguration, too). An
+exit can answer a test from any address it can make connections from, so this
+is how to keep addresses that many people share, such as an ISP's carrier-grade
+NAT or a known open proxy, out of the list. A relay is still listed at the
+address it advertises in its descriptor. May be given more than once.
+(Default: none)
 
 .SH SIGNALS
 \fBtordnsel\fR catches the following signals:

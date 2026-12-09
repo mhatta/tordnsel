@@ -611,7 +611,9 @@ initializeNetworkStateManager static exitTestConfig conf = do
     , nsmcfStateDir = cfStateDirectory conf
     , nsmcfRandom = randomHandle static
     , nsmcfExitTestConfig = exitTestConfig `fmap` cfTestConfig conf
-    , nsmcfExitLists = cfExitLists conf }
+    , nsmcfExitLists = cfExitLists conf
+    , nsmcfExitTestIgnore = cfExitTestIgnoreAddresses conf
+    , nsmcfRequireRunning = cfRequireRunningFlag conf }
 
 -- | Reconfigure the logger if it's running, or attempt to restart it if it's
 -- not running, given the new config.
@@ -654,7 +656,9 @@ reconfigureListenersAndNetworkStateManager static conf errorRespond = do
                     , nsmcfExitTestConfig =
                         mkExitTestConfig static newListenerMap conf
                           `fmap` cfTestConfig conf
-                    , nsmcfExitLists = cfExitLists conf })
+                    , nsmcfExitLists = cfExitLists conf
+    , nsmcfExitTestIgnore = cfExitTestIgnoreAddresses conf
+    , nsmcfRequireRunning = cfRequireRunningFlag conf })
            (networkStateManager s)
   case r of
     Left e -> do

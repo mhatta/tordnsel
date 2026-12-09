@@ -15,6 +15,7 @@ module TorDNSEL.ExitList.Tests (tests) where
 import qualified Data.ByteString.Char8 as B
 import Data.Either (isLeft)
 import qualified Data.Map as M
+import Data.Maybe (isJust)
 import qualified Data.Set as S
 import Network.Socket (HostAddress)
 import Test.HUnit (Test(..), (@=?), (@?))
@@ -23,13 +24,15 @@ import TorDNSEL.Directory.Internals
 import TorDNSEL.Document
 import TorDNSEL.ExitList
 import TorDNSEL.NetworkState.Internals
-  (maxRoutersPerTestedAddress, roomAtAddress)
+  (maxRoutersPerTestedAddress, roomAtAddress, forgetTestedAddresses)
 import TorDNSEL.NetworkState.Types
+import TorDNSEL.Fixtures (networkState, now, ridA)
+import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import TorDNSEL.Util
 
 tests :: Test
 tests = TestList [ patterns, namedLists, someAccepted, boundedWork, listHits
-                 , routersPerAddress ]
+                 , routersPerAddress, forgettingAddresses ]
 
 patterns :: Test
 patterns = TestList . map TestCase $
@@ -182,6 +185,30 @@ routersPerAddress = TestList . map TestCase $
     ridN i = either (error . ($ "")) id . decodeBase16RouterID . B.pack $
                replicate (40 - length h) '0' ++ h
       where h = show i
+
+-- | Addresses an operator excludes are forgotten, but never a router's
+-- descriptor address.
+forgettingAddresses :: Test
+forgettingAddresses = TestList . map TestCase $
+  [ -- 10.0.0.99, seen only in a test through ridA, goes; ridA stays at its
+    -- own 10.0.0.11, which a test never showed
+    M.keys (nsAddrs gone) @=?
+      [ip "10.0.0.11", ip "10.0.0.12", ip "10.0.0.13"]
+  , False @=? isJust (rtrTestResults =<< M.lookup ridA (nsRouters gone))
+    -- a test that also showed ridA at its descriptor address: the address
+    -- stays mapped to ridA
+  , Just (S.singleton ridA) @=?
+      M.lookup (ip "10.0.0.11") (nsAddrs (forgetTestedAddresses
+        (== ip "10.0.0.11") withOwn))
+  , networkState `same` forgetTestedAddresses (const False) networkState ]
+  where
+    gone = forgetTestedAddresses (== ip "10.0.0.99") networkState
+    withOwn = networkState { nsRouters = M.adjust
+      (\r -> r { rtrTestResults = fmap (\t -> t { tstAddresses =
+                   M.insert (ip "10.0.0.11") (posixSecondsToUTCTime (now - 60))
+                            (tstAddresses t) })
+                   (rtrTestResults r) }) ridA (nsRouters networkState) }
+    same a b = (nsAddrs a, M.keys (nsRouters a)) @=? (nsAddrs b, M.keys (nsRouters b))
 
 isErr :: Either ShowS a -> Bool
 isErr = isLeft

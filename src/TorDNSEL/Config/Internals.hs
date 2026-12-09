@@ -116,6 +116,10 @@ data Config = Config
   , cfDNSClientSubnet     :: Bool
     -- | Clients allowed to fetch metrics from the web interface.
   , cfHTTPMetricsAllowFrom :: [AddressPattern]
+    -- | Addresses that exit tests may never show a relay exiting from.
+  , cfExitTestIgnoreAddresses :: [AddressPattern]
+    -- | List only relays that the consensus says are running.
+  , cfRequireRunningFlag  :: Bool
   } deriving Show
 
 -- | Exit test configuration options.
@@ -156,13 +160,16 @@ knownConfigItems
   , "DNSRateLimit"
   , "HTTPTrustedProxy"
   , "DNSClientSubnet"
-  , "HTTPMetricsAllowFrom" ]
+  , "HTTPMetricsAllowFrom"
+  , "ExitTestIgnoreAddress"
+  , "RequireRunningFlag" ]
 
 -- | Config items that may be given more than once. Their values are joined
 -- with newlines.
 multiValuedConfigItems :: Set ByteString
 multiValuedConfigItems = S.fromList . map toItem $
-  [ "ExitList", "HTTPTrustedProxy", "HTTPMetricsAllowFrom" ]
+  [ "ExitList", "HTTPTrustedProxy", "HTTPMetricsAllowFrom"
+  , "ExitTestIgnoreAddress" ]
 
 -- | Merge in default config options, check for missing options, and parse
 -- individual config values.
@@ -194,7 +201,9 @@ makeConfig conf =
     rateLimit `app`
     "HTTPTrustedProxy" `app`
     "DNSClientSubnet" `app`
-    "HTTPMetricsAllowFrom"
+    "HTTPMetricsAllowFrom" `app`
+    "ExitTestIgnoreAddress" `app`
+    "RequireRunningFlag"
   where
     conf' = M.union conf . M.fromList . map (toItem *** toItem) $
       [ "DNSListenAddress"    ~> "127.0.0.1:53"
@@ -204,7 +213,8 @@ makeConfig conf =
       , "TorSocksAddress"     ~> "127.0.0.1:9050"
       , "Log"                 ~> "notice stdout"
       , "DNSRateLimit"        ~> "100"
-      , "DNSClientSubnet"     ~> "True" ]
+      , "DNSClientSubnet"     ~> "True"
+      , "RequireRunningFlag"  ~> "False" ]
     (~>) = (,)
     f `app` addr = f `ap` parse (B.pack addr) conf'
     -- We listen for DNS and HTTP on IP addresses only.

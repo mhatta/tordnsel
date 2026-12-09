@@ -44,8 +44,13 @@ data NetworkState = NetworkState
   { -- | A map from listen address to routers.
     nsAddrs   :: !(Map HostAddress (Set RouterID)),
     -- | All the routers we know about.
-    nsRouters :: !(Map RouterID Router) }
+    nsRouters :: !(Map RouterID Router),
+    -- | List a router only if the consensus says it's running
+    -- ('rtrIsRunning'), as well as having a recent descriptor? (The
+    -- @RequireRunningFlag@ option, kept here so that answering a query
+    -- needs only the network state.)
+    nsRequireRunning :: !Bool }
 
 -- | The empty network state.
 emptyNetworkState :: NetworkState
-emptyNetworkState = NetworkState M.empty M.empty
+emptyNetworkState = NetworkState M.empty M.empty False

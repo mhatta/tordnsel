@@ -23,6 +23,7 @@ import Network.Socket (SockAddr(..))
 import Test.HUnit (Test(..), (@=?))
 
 import TorDNSEL.Config.Internals
+import TorDNSEL.AddressPattern (AddressPattern(..))
 import TorDNSEL.Main (supplementaryGroups)
 import TorDNSEL.Util (hush)
 
@@ -49,7 +50,19 @@ tests = TestList . map TestCase $
   , Nothing @=? fmap cfDNSListenAddress (hush . makeConfig $
                   M.insert "dnslistenaddress" "unix:/run/dns" config)
   , Nothing @=? fmap cfHTTPListenAddress (hush . makeConfig $
-                  M.insert "httplistenaddress" "unix:/run/http" config) ]
+                  M.insert "httplistenaddress" "unix:/run/http" config)
+  -- exit test addresses to ignore (given twice, joined by a newline), and
+  -- whether to require the Running flag; neither has to be given
+  , Just ([Net4 0x64400000 0xffc00000, Net4 0xc0000221 0xffffffff], True)
+      @=? fmap (\c -> (cfExitTestIgnoreAddresses c, cfRequireRunningFlag c))
+               (hush . makeConfig $ M.union (toConfig
+                  [ "ExitTestIgnoreAddress" ~> "100.64.0.0/10\n192.0.2.33"
+                  , "RequireRunningFlag"    ~> "True" ]) config)
+  , Just ([], False)
+      @=? fmap (\c -> (cfExitTestIgnoreAddresses c, cfRequireRunningFlag c))
+               (hush (makeConfig config))
+  , Nothing @=? fmap cfExitTestIgnoreAddresses (hush . makeConfig $
+                  M.insert "exittestignoreaddress" "not-an-address" config) ]
 
 config' = toConfig
   [ "User"       ~> "nobody"
