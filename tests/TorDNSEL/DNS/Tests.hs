@@ -14,7 +14,14 @@
 -- #hide
 module TorDNSEL.DNS.Tests (tests) where
 
-import Control.Monad (replicateM)
+import Control.Concurrent (forkIO, killThread, threadDelay)
+import qualified Control.Exception as E
+import Control.Monad (replicateM, forM_)
+import Network.Socket
+  ( Family(AF_INET), SocketType(Datagram), SockAddr(..), socket
+  , bind, close, getSocketName, tupleToHostAddress )
+import qualified Network.Socket.ByteString as NSB
+import System.Timeout (timeout)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Internal as B (c2w)
 import qualified Data.ByteString.Lazy as L
@@ -24,7 +31,7 @@ import Data.Binary.Get (runGet, skip)
 
 import TorDNSEL.DNS.Internals
 
-tests = TestList . map TestCase $
+tests = TestList $ TestCase udpWorkersTest : map TestCase (
   [ Just q @=? decodeMessage query
   , Just r @=? decodeMessage aResponse
   , Just r' @=? decodeMessage soaResponse
@@ -52,7 +59,7 @@ tests = TestList . map TestCase $
   , Nothing @=? decodeQuery (pointerChain 100 50)
   , Nothing @=? decodeQuery (withCounts 2 0 0 0 query)
   , Nothing @=? decodeQuery (withCounts 1 0 0 3 query)
-  , Nothing @=? decodeQuery (Packet (B.take 11 (unPacket query))) ]
+  , Nothing @=? decodeQuery (Packet (B.take 11 (unPacket query))) ])
 
 -- | A response whose answer section starts with a record holding, as its data,
 -- a chain of @n@ compression pointers each pointing to the one before (the
@@ -172,3 +179,39 @@ toPacket = Packet . B.pack . map B.c2w
 -- | 'query' with QCLASS * (255) instead of IN.
 anyClassQuery :: Packet
 anyClassQuery = Packet $ B.init (unPacket query) `B.snoc` 255
+
+
+-- | Queries over UDP are answered by several workers, so that a slow query,
+-- or one whose handler fails, doesn't hold up the others.
+udpWorkersTest :: IO ()
+udpWorkersTest = E.bracket open closeBoth $ \(server, client) -> do
+  addr <- getSocketName server
+  let handler _ msg = case qName (msgQuestion msg) of
+        DomainName (Label l : _)
+          | l == B.pack (map B.c2w "slow") -> threadDelay 3000000 >> answer msg
+          | l == B.pack (map B.c2w "boom") -> E.throwIO (userError "boom")
+        _ -> answer msg
+      answer msg = return $ Just msg { msgQR = True }
+      ask name = do
+        let m = q { msgQuestion = Question (toName [name, "com"]) TA IN }
+        NSB.sendTo client (unPacket (encodeMessage m)) addr
+  t <- forkIO $ runServer server (\_ _ -> return ()) handler
+  -- more slow queries than there are workers, less one
+  forM_ [2 .. udpWorkers] $ \_ -> ask "slow"
+  forM_ (replicate 3 "boom") ask
+  _ <- ask "fast"
+  reply <- timeout 1000000 (NSB.recvFrom client 4096)
+  killThread t
+  case reply >>= decodeMessage . Packet . fst of
+    Just m  -> (True, toName ["fast", "com"]) @=? (msgQR m, qName (msgQuestion m))
+    Nothing -> fail "the fast query wasn't answered within a second"
+  where
+    open = do
+      let lo = SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1))
+      server <- socket AF_INET Datagram 0
+      bind server lo
+      client <- socket AF_INET Datagram 0
+      -- runServer ignores privileged source ports; an ephemeral one is fine
+      bind client lo
+      return (server, client)
+    closeBoth (server, client) = close server >> close client

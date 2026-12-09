@@ -23,6 +23,8 @@ module TorDNSEL.DNS.Internals (
   -- * I\/O
     runServer
   , recvMessageFrom
+  , udpWorkers
+  , udpQueueLength
   , sendMessageTo
   , recvFrom
   , sendTo
@@ -88,6 +90,9 @@ module TorDNSEL.DNS.Internals (
   , badVersRCode
   ) where
 
+import Control.Concurrent (forkIO, killThread)
+import Control.Concurrent.STM
+  (atomically, newTBQueueIO, readTBQueue, writeTBQueue, isFullTBQueue)
 import qualified Control.Exception as E
 import Control.Monad
   (when, unless, replicateM, liftM2, liftM3, forM, forever, join)
@@ -125,15 +130,37 @@ import TorDNSEL.Util
 -- handler and send back responses returned by the handler. Responses that
 -- don't fit in what the query allows ('udpPayloadLimit') are truncated, which
 -- tells the client to ask again over TCP.
+--
+-- One thread receives datagrams and queues them; 'udpWorkers' threads take
+-- them from the queue, decode them, and answer them. A slow query holds up
+-- one worker, not every query behind it. When the queue is full (more than
+-- 'udpQueueLength' datagrams waiting), datagrams are dropped, as the kernel
+-- would drop them were we slower still; they're counted as received, with
+-- nothing sent. The workers are killed when this returns or is interrupted.
 runServer
   :: Socket -> (Int -> Int -> IO ()) -> (SockAddr -> Message -> IO (Maybe Message))
   -> IO ()
-{-# INLINE runServer #-} -- critical
-runServer sock stats handler = forever $ do
-  (msg,inBytes,addr) <- recvMessageFrom sock
-  outBytes <- handleQuery msg addr
-  stats inBytes outBytes
+runServer sock stats handler = do
+  queue <- newTBQueueIO (fromIntegral udpQueueLength)
+  E.bracket (replicateM udpWorkers . forkIO $ worker queue)
+            (mapM_ killThread) $ \_ -> forever $ do
+    (pkt,addr) <- NSB.recvFrom sock 4096
+    queued <- atomically $ do
+      full <- isFullTBQueue queue
+      unless full $ writeTBQueue queue (pkt,addr)
+      return (not full)
+    unless queued $ stats (B.length pkt) 0
   where
+    worker queue = forever $ do
+      (pkt,addr) <- atomically $ readTBQueue queue
+      outBytes <- answer (decodeQuery $ Packet pkt) addr
+      stats (B.length pkt) outBytes
+    -- A failure answering one query mustn't take its worker with it (and
+    -- leave the queue with fewer workers): count it as nothing sent.
+    answer msg addr = handleQuery msg addr `E.catch` \e ->
+      case E.fromException e of
+        Just (E.SomeAsyncException _) -> E.throwIO e
+        Nothing                       -> return 0
     -- Ignore datagrams from privileged ports: legitimate resolvers never use
     -- them, and answering them would let us be used in reflection attacks
     -- against services such as chargen or echo.
@@ -147,6 +174,14 @@ runServer sock stats handler = forever $ do
     sourcePort (SockAddrInet port _)      = Just (fromIntegral port :: Int)
     sourcePort (SockAddrInet6 port _ _ _) = Just (fromIntegral port)
     sourcePort _                          = Nothing
+
+-- | How many threads answer queries arriving over UDP (see 'runServer').
+udpWorkers :: Int
+udpWorkers = 4
+
+-- | How many datagrams may wait to be answered (see 'runServer').
+udpQueueLength :: Int
+udpQueueLength = 1024
 
 -- | Read a DNS message from a bound UDP socket. Return the source 'SockAddr',
 -- the number of bytes read, and @'Just' msg@ if the message is a query we
