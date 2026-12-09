@@ -319,6 +319,12 @@ Make exit test connections to this IP address and these TCP ports. These should
 be publicly accessible from Tor exits. This option is only required when
 \fBEnableActiveTesting\fR is set to \fBTrue\fR. (Default: none)
 .TP
+\fBRequireRunningFlag \fR\fBFalse\fR|\fBTrue\fP
+If true, list a relay only while the latest consensus says it's running. If
+false, a relay is listed while its latest descriptor is less than 48 hours old,
+running or not: that lists more relays, but also relays the directory
+authorities have stopped listing. (Default: False)
+.TP
 \fBExitTestIgnoreAddress \fR\fIADDRESS\fR[\fB/\fR\fIBITS\fR] ...\fP
 Ignore exit tests showing an exit exiting from these IPv4 addresses or
 networks, and forget such results already kept (on reconfiguration, too). An

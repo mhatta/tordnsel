@@ -246,10 +246,11 @@ renderMetrics version s start now ns = B.pack . unlines $ concat
   , metric "tordnsel_relays" "gauge"
       "Relays we know of, and those we think are running."
       [ ("{state=\"known\"}", fromIntegral (M.size routers))
-      , ("{state=\"running\"}", count running) ]
+      , ("{state=\"running\"}", fromIntegral (length listed)) ]
   , metric "tordnsel_running_exits" "gauge"
       "Running relays whose exit policy permits connections somewhere."
-      [("", count runningExit)]
+      [("", fromIntegral . length $
+              filter (descriptorAcceptsDestination anyDestination) listed)]
   , metric "tordnsel_exit_addresses" "gauge"
       "Addresses listed as exit addresses (from descriptors and exit tests)."
       [("", fromIntegral . length $ exitAddressesTo now ns anyDestination)]
@@ -269,9 +270,8 @@ renderMetrics version s start now ns = B.pack . unlines $ concat
   where
     routers = nsRouters ns
     descs = [ d | r <- M.elems routers, Just d <- [rtrDescriptor r] ]
-    running d = isRunning now d
-    runningExit d = isRunning now d &&
-                    descriptorAcceptsDestination anyDestination d
+    -- relays we'd list (see 'listedDescriptor'), and those that are exits
+    listed = [ d | r <- M.elems routers, Just d <- [listedDescriptor now ns r] ]
     count p = fromIntegral . length $ filter p descs
     counter name help v = metric name "counter" help [("", v)]
     metric :: String -> String -> String -> [(String, Integer)] -> [String]

@@ -50,6 +50,8 @@ module TorDNSEL.ExitList (
   , routersExitingFrom
   , exitFingerprints
   , isRunning
+  , listedDescriptor
+  , listedRoutersExitingFrom
   , maxRouterAge
   , anyDestination
   ) where
@@ -262,19 +264,37 @@ routersExitingFrom s addr =
   maybe [] (mapMaybe lookupDesc . S.elems) (addr `M.lookup` nsAddrs s)
   where lookupDesc rid = rtrDescriptor =<< rid `M.lookup` nsRouters s
 
+-- | The descriptor of a router we'd list now: one we've had a descriptor
+-- for, published recently enough ('isRunning'), and, if the network state
+-- says so ('nsRequireRunning'), that the consensus says is running.
+listedDescriptor :: POSIXTime -> NetworkState -> Router -> Maybe Descriptor
+{-# INLINE listedDescriptor #-}
+listedDescriptor now s r = do
+  d <- rtrDescriptor r
+  if isRunning now d && (rtrIsRunning r || not (nsRequireRunning s))
+    then Just d else Nothing
+
+-- | The descriptors of the routers we'd list now ('listedDescriptor') whose
+-- traffic may leave the Tor network from the given address.
+listedRoutersExitingFrom
+  :: POSIXTime -> NetworkState -> HostAddress -> [Descriptor]
+listedRoutersExitingFrom now s addr =
+  maybe [] (mapMaybe listed . S.elems) (addr `M.lookup` nsAddrs s)
+  where listed rid = listedDescriptor now s =<< rid `M.lookup` nsRouters s
+
 -- | Is there a running Tor exit node exiting from the given address whose exit
 -- policy permits connections to the destination?
 isExitTo :: POSIXTime -> NetworkState -> HostAddress -> Destination -> Bool
 {-# INLINE isExitTo #-}
-isExitTo now s addr dest = any ok (routersExitingFrom s addr)
-  where ok d = isRunning now d && descriptorAcceptsDestination dest d
+isExitTo now s addr dest =
+  any (descriptorAcceptsDestination dest) (listedRoutersExitingFrom now s addr)
 
 -- | The identities of the running Tor exit nodes exiting from the given
 -- address whose exit policy permits connections to the destination.
 exitFingerprints
   :: POSIXTime -> NetworkState -> HostAddress -> Destination -> [RouterID]
 exitFingerprints now s addr dest =
-  [ descRouterID d | d <- routersExitingFrom s addr, isRunning now d
+  [ descRouterID d | d <- listedRoutersExitingFrom now s addr
                    , descriptorAcceptsDestination dest d ]
 
 -- | All addresses from which running Tor exit nodes whose exit policy permits
@@ -283,6 +303,6 @@ exitAddressesTo :: POSIXTime -> NetworkState -> Destination -> [HostAddress]
 exitAddressesTo now s dest =
   [addr | (addr,rids) <- M.toAscList (nsAddrs s), any ok (S.elems rids)]
   where
-    ok rid = case rtrDescriptor =<< rid `M.lookup` nsRouters s of
-      Just d -> isRunning now d && descriptorAcceptsDestination dest d
+    ok rid = case listedDescriptor now s =<< rid `M.lookup` nsRouters s of
+      Just d -> descriptorAcceptsDestination dest d
       Nothing -> False

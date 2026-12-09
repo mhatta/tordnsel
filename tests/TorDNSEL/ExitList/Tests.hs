@@ -32,7 +32,7 @@ import TorDNSEL.Util
 
 tests :: Test
 tests = TestList [ patterns, namedLists, someAccepted, boundedWork, listHits
-                 , routersPerAddress, forgettingAddresses ]
+                 , routersPerAddress, forgettingAddresses, runningFlag ]
 
 patterns :: Test
 patterns = TestList . map TestCase $
@@ -209,6 +209,25 @@ forgettingAddresses = TestList . map TestCase $
                             (tstAddresses t) })
                    (rtrTestResults r) }) ridA (nsRouters networkState) }
     same a b = (nsAddrs a, M.keys (nsRouters a)) @=? (nsAddrs b, M.keys (nsRouters b))
+
+-- | With 'nsRequireRunning', a router is listed only if the consensus says
+-- it's running; without, a recent descriptor is enough.
+runningFlag :: Test
+runningFlag = TestList . map TestCase $
+  [ (True, True) @=? (exitFrom notRunning False, exitFrom running False)
+  , (False, True) @=? (exitFrom notRunning True, exitFrom running True)
+  , [] @=? exitFingerprints now (state notRunning True) (ip "10.0.0.11") DestAny
+  -- ridA's addresses (its own and the tested one) go; ridC's stays
+  , [ip "10.0.0.13"] @=? exitAddressesTo now (state notRunning True) DestAny
+  , [ip "10.0.0.11", ip "10.0.0.13", ip "10.0.0.99"]
+      @=? exitAddressesTo now (state notRunning False) DestAny ]
+  where
+    notRunning r = r { rtrIsRunning = False }
+    running r = r { rtrIsRunning = True }
+    state f req = networkState
+      { nsRouters = M.adjust f ridA (nsRouters networkState)
+      , nsRequireRunning = req }
+    exitFrom f req = isExitTo now (state f req) (ip "10.0.0.11") DestAny
 
 isErr :: Either ShowS a -> Bool
 isErr = isLeft
