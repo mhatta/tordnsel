@@ -98,7 +98,7 @@ import System.Timeout (timeout)
 import TorDNSEL.AddressPattern
 import TorDNSEL.Control.Concurrent.Link
 import TorDNSEL.Control.Concurrent.Util
-import TorDNSEL.Directory (encodeBase16RouterID)
+import TorDNSEL.Directory (Descriptor(..), encodeBase16RouterID)
 import TorDNSEL.ExitList
 import TorDNSEL.Log
 import TorDNSEL.NetworkState
@@ -585,14 +585,24 @@ handleRequest conf now ns peerAddr localAddr req
         , (B.pack "listed", JBool isListed) ]
     route "/api/v1/exit" = either badRequest id $ do
       qAddr <- addrParam "ip"
-      let fps = exitFingerprints now ns qAddr anyDestination
+      let exits = [ d | d <- listedRoutersExitingFrom now ns qAddr
+                      , descriptorAcceptsDestination anyDestination d ]
+          fingerprint = JString . B.map toUpper . encodeBase16RouterID .
+                          descRouterID
+          -- Where the address comes from: the relay's descriptor, or only
+          -- an exit test through it (which an exit can answer from an
+          -- address not its own: see the man page).
+          source d | descListenAddr d == qAddr = B.pack "descriptor"
+                   | otherwise                 = B.pack "exit-test"
       return . jsonResponse cacheLong $ JObject
         [ (B.pack "query", JString $ B.pack "exit")
         , (B.pack "ip", showAddr qAddr)
-        , (B.pack "listed", JBool $ qAddr == 0x7f000002 || not (null fps))
-        , (B.pack "fingerprints",
-             JArray [JString . B.map toUpper $ encodeBase16RouterID fp
-                    | fp <- fps]) ]
+        , (B.pack "listed", JBool $ qAddr == 0x7f000002 || not (null exits))
+        , (B.pack "fingerprints", JArray (map fingerprint exits))
+        , (B.pack "relays", JArray
+             [ JObject [ (B.pack "fingerprint", fingerprint d)
+                       , (B.pack "source", JString (source d)) ]
+             | d <- exits ]) ]
     route "/api/ip" =
       let isTor = case (ipv4Of clientAddr, publicAddr) of
             (Just c, Just (a,p)) -> listed' c (DestAddrPort a p)

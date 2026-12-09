@@ -196,8 +196,15 @@ endpoints = do
 
   -- "exit": is the address an exit at all, and which relays exit from it
   (200, "{\"query\":\"exit\",\"ip\":\"10.0.0.99\",\"listed\":true,\
-        \\"fingerprints\":[\"6161616161616161616161616161616161616161\"]}\n")
+        \\"fingerprints\":[\"6161616161616161616161616161616161616161\"],\
+        \\"relays\":[{\"fingerprint\":\
+        \\"6161616161616161616161616161616161616161\",\
+        \\"source\":\"exit-test\"}]}\n")
     @=? (\r -> (status r, body r)) (get' "/api/v1/exit?ip=10.0.0.99" client)
+  -- 10.0.0.11 is ridA's own address
+  "\"source\":\"descriptor\"" `B.isInfixOf`
+    body (get' "/api/v1/exit?ip=10.0.0.11" client)
+    @? "exit query, the relay's own address"
   "\"listed\":false" `B.isInfixOf` body (get' "/api/v1/exit?ip=10.0.0.12" client)
     @? "exit query, router not running"
   400 @=? status (get' "/api/v1/exit?ip=10.0.0" client)

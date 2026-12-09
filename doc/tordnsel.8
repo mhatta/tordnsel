@@ -87,7 +87,9 @@ JSON answer to the "me" query, where the destination is the HTTP client.
 .TP
 \fB/api/v1/exit?ip=\fR\fIIP\fP
 JSON answer to the "exit" query, with the fingerprints of the relays exiting
-from \fIIP\fR.
+from \fIIP\fR, and for each relay where the address comes from: "descriptor"
+(the relay advertises it) or "exit-test" (only an exit test through the relay
+showed it, which an exit can answer from an address not its own).
 .TP
 \fB/api/ip\fP
 Whether the HTTP client connects from a Tor exit able to reach this server, in
