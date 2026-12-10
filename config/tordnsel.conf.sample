@@ -108,6 +108,12 @@
 #ExitList examplenet 192.0.2.10:6667,6697 198.51.100.0/24:6660-6669
 #ExitList mail 203.0.113.25:25,465,587
 
+## List a relay only while the latest consensus says it's running. By
+## default, a relay is listed while its latest descriptor is less than 48
+## hours old, whether or not the consensus still lists it as running. The
+## default is "False".
+#RequireRunningFlag True
+
 ################ HTTP interface ###########################################
 ##
 ## The web interface provides the same data as the DNS interface:
@@ -162,3 +168,12 @@
 ## should be publicly accessible from Tor exit nodes. This option is only
 ## required when EnableActiveTesting is set to True.
 #TestDestinationAddress 10.0.0.1:80,443,110,53,22,5190,6667,9030
+
+## Ignore exit tests showing an exit exiting from these IPv4 addresses or
+## networks. An exit can answer a test from any address it can make
+## connections from (an open proxy, a host behind an ISP's carrier-grade
+## NAT), so list here addresses that many people share and that should
+## never be listed as Tor exits. A relay is still listed at the address its
+## descriptor advertises. May be given more than once.
+#ExitTestIgnoreAddress 100.64.0.0/10
+#ExitTestIgnoreAddress 192.0.2.33
