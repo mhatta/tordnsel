@@ -135,6 +135,22 @@ ipv6Queries = TestCase $ do
     @=? msgAnswers r2
   let (t3,_) = ask client TA (nibbles other)
   typ "t3" Negative t3
+  -- a resolver minimising query names asks for each ancestor of a name, and
+  -- may take NXDOMAIN for any of them as the answer (RFC 8020). Four
+  -- nibbles, "1.0.0.2", are also the IPv4 address 2.0.0.1.
+  let ancestors ls = take (length ls) (iterate (drop 1) ls)
+      rcodes ls = [ msgRCode (snd (ask (from6 other) TA l)) | l <- ancestors ls ]
+      allExist what ls = all (== NoError) (rcodes ls) @? what
+  allExist "exit" (nibbles exitAddr)
+  allExist "me" (nibbles exitAddr ++ ["443","me"])
+  allExist "ip-port" (nibbles exitAddr ++ ["443"] ++ nibbles other ++ ["ip-port"])
+  -- the port is a single digit too, so nine labels are a whole IPv4 query
+  allExist "ip-port, one-digit port"
+    (["1","0","0","2","9","1","0","0","2","ip-port"])
+  let (t3b,r3b) = ask client TA ["1","0","0","2"]
+  typ "t3b" Negative t3b
+  (NoError, []) @=? (msgRCode r3b, msgAnswers r3b)
+  NXDomain @=? msgRCode (snd (ask client TA ["1","0","0","20"]))
   -- ip-port: only the port matters for an IPv6 exit
   let (t4,_) = ask client TA (nibbles exitAddr ++ ["443"] ++ nibbles other ++
                               ["ip-port"])

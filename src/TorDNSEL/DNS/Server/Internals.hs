@@ -48,7 +48,7 @@ module TorDNSEL.DNS.Server.Internals where
 import Prelude hiding (log)
 import qualified Control.Exception as E
 import Control.Monad (when, guard, forever)
-import Data.Bits ((.|.), (.&.), shiftL)
+import Data.Bits ((.|.), (.&.), shiftL, shiftR)
 import Data.IORef (IORef, newIORef, readIORef, atomicModifyIORef')
 import qualified Data.ByteString.Char8 as B
 import Data.ByteString (ByteString)
@@ -373,8 +373,11 @@ dnsResponse c src msg now ns = withEDNS $ case () of
         PartialQuery -> (Other, emptyAnswer soa)
         NoSuchName   -> (Other, nxDomain soa)
         FullQuery query
-          | isListed query -> positive query
-          | otherwise      -> (Negative, nxDomain (soaFor query))
+          | isListed query     -> positive query
+          -- There may be IPv6 names below this one, and NXDOMAIN would deny
+          -- those too (RFC 8020).
+          | hasNamesBelow query -> (Negative, emptyAnswer (soaFor query))
+          | otherwise          -> (Negative, nxDomain (soaFor query))
     | otherwise -> (Other, nxDomain soa) -- impossible
   where
     badOPT = malformedOPT msg
@@ -581,6 +584,19 @@ isMeQuery :: ExitListQuery -> Bool
 isMeQuery IPMe{}  = True
 isMeQuery IPMe6{} = True
 isMeQuery _       = False
+
+-- | Is the name of this query also the start of the names of IPv6 queries?
+-- An IPv4 address of four one-digit numbers looks like the first four
+-- nibbles of an IPv6 address: @1.0.0.2.{zone}@ is 2.0.0.1, but also what a
+-- resolver minimising query names (RFC 9156) asks about on its way to any
+-- address in @2001::\/16@.
+hasNamesBelow :: ExitListQuery -> Bool
+hasNamesBelow q = case q of
+  IPExit a     -> digits a
+  IPMe a _     -> digits a
+  IPPort a d p -> digits a && digits d && p <= 9
+  _            -> False
+  where digits a = and [ (a `shiftR` i) .&. 0xff <= 9 | i <- [0, 8, 16, 24] ]
 
 -- | The address used to test DNSBL configurations (RFC 5782, section 5).
 -- It is always listed.
