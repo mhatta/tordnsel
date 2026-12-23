@@ -712,8 +712,12 @@ isLoopback (SockAddrInet6 _ _ (0, 0, 0, 1) _) = True
 isLoopback (SockAddrInet6 _ _ (0, 0, 0xffff, a) _) = a .&. 0xff000000 == 0x7f000000
 isLoopback _ = False
 
--- | The client network an address belongs to.
+-- | The client network an address belongs to: a /24 for IPv4, a /56 for
+-- IPv6. An IPv4-mapped IPv6 address (from a dual-stack socket) counts as
+-- IPv4, as for the connection limits (see "TorDNSEL.ConnLimit"); otherwise
+-- every IPv4 client would share one network.
 rateKey :: SockAddr -> RateKey
 rateKey (SockAddrInet _ addr)            = Net4 (ntohl addr .&. 0xffffff00)
+rateKey (SockAddrInet6 _ _ (0, 0, 0xffff, a) _) = Net4 (a .&. 0xffffff00)
 rateKey (SockAddrInet6 _ _ (a, b, _, _) _) = Net6 a (b .&. 0xffffff00)
 rateKey _                                = Net4 0

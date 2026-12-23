@@ -318,6 +318,11 @@ rateLimiting = TestCase $ do
   rl5 <- run 100 (v6 0x00000100) emptyRateLimiter [Allow, Allow, Slip]
   _   <- run 100 (v6 0x000001ff) rl5 [Drop]
   _   <- run 100 (v6 0x00000200) rl5 [Allow]
+  -- IPv4-mapped IPv6 addresses count as IPv4: they share the IPv4
+  -- network's bucket, not one bucket for all of them
+  let mapped x = SockAddrInet6 40000 0 (0, 0, 0xffff, ip x) 0
+  rateKey (v4 "192.0.2.1") @=? rateKey (mapped "192.0.2.77")
+  False @=? (rateKey (mapped "192.0.2.1") == rateKey (mapped "203.0.113.1"))
   -- networks whose buckets have filled up again are forgotten
   let (_, rl6) = rateLimit 2 103 (v4 "198.51.100.1") rl3
   M.keys (rlBuckets rl6) @=? [rateKey (v4 "198.51.100.1")]
