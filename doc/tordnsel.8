@@ -220,8 +220,10 @@ unspecified:
 \fBDNSListenAddress \fR\fIIPADDR\fR:\fIPORT\fP
 Bind the name server to this IP address and port, both UDP and TCP. If you
 want to bind to all interfaces, set \fIIPADDR\fR to "0.0.0.0". IPv6 addresses
-are written in brackets, e.g. "[::]:53". The ports are bound before dropping
-privileges. (Default: 127.0.0.1:53)
+are written in brackets, e.g. "[::]:53"; IPv6 sockets accept IPv6 only, so
+to serve both, give the option twice (e.g. "0.0.0.0:53" and "[::]:53"). May be
+given up to 8 times. The ports are bound before dropping privileges. (Default:
+127.0.0.1:53)
 .TP
 \fBAddress \fR\fIIPADDR\fP
 Return \fIIPADDR\fR in response to requests for the A record matching the
@@ -278,13 +280,15 @@ may contain letters, digits and hyphens. This option may be given several times
 to define several lists. (Default: none)
 .TP
 \fBHTTPListenAddress \fR\fIIPADDR\fR:\fIPORT\fP
-Serve the HTTP interface on this TCP address. The port is bound before dropping
+Serve the HTTP interface on this TCP address. May be given up to 8 times, e.g.
+once for IPv4 and once for IPv6. The ports are bound before dropping
 privileges. (Default: none, the HTTP interface is disabled)
 .TP
 \fBHTTPPublicAddress \fR\fIIPADDR\fR:\fIPORT\fP
 The IPv4 address and port at which clients reach the HTTP interface, if it
 differs from \fBHTTPListenAddress\fR (e.g. behind NAT or a port redirection).
-Used by /api/ip. (Default: the address of the listening socket)
+Used by /api/ip; for IPv6 clients, only its port is. (Default: the address
+of the listening socket)
 .TP
 \fBDNSClientSubnet \fR\fBTrue\fR|\fBFalse\fP
 Answer "me" queries about the client subnet given in the EDNS client subnet

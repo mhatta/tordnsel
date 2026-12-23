@@ -112,8 +112,8 @@ import TorDNSEL.Util
 
 -- | The web interface configuration.
 data WebConfig = WebConfig
-  { -- | The listening HTTP socket.
-    webSocket        :: !Socket
+  { -- | The listening HTTP sockets (e.g. one IPv4 and one IPv6).
+    webSockets       :: ![Socket]
     -- | Operator-configured lists of destinations for \"list\" queries.
   , webLists         :: !NamedLists
     -- | The address and port at which clients reach us, if it differs from
@@ -130,7 +130,7 @@ data WebConfig = WebConfig
   }
 
 instance Eq WebConfig where
-  x == y = webSocket x == webSocket y && webLists x == webLists y &&
+  x == y = webSockets x == webSockets y && webLists x == webLists y &&
            webPublicAddress x == webPublicAddress y &&
            webTrustedProxies x == webTrustedProxies y &&
            webMetricsAllowFrom x == webMetricsAllowFrom y
@@ -151,7 +151,8 @@ data WebMessage
 -- | The server's state.
 data WebState = WebState
   { webConf         :: !WebConfig
-  , listenerTid     :: !ThreadId
+    -- | The threads accepting connections, and the socket each listens on.
+  , listenerTids    :: !(M.Map ThreadId Socket)
     -- | Running handlers and the client each one serves.
   , handlers        :: !(M.Map ThreadId SockAddr)
     -- | How many handlers each client network has.
@@ -169,8 +170,8 @@ startWebServer initConf = do
   sem <- newQSem maxHandlers
   tid <- forkLinkIO $ do
     setTrapExit $ (writeMsgChan chan .) . Exit
-    initListener <- forkListener chan sem (webSocket initConf)
-    flip fix (WebState initConf initListener M.empty emptyConnCounts S.empty
+    initListeners <- forkListeners chan sem (webSockets initConf)
+    flip fix (WebState initConf initListeners M.empty emptyConnCounts S.empty
                        Nothing) $
      \loop (!s) -> do
       message <- readMsgChan chan
@@ -223,21 +224,21 @@ startWebServer initConf = do
           let newConf = reconf (webConf s)
           when (newConf /= webConf s) $
             log Notice "Reconfiguring web server."
-          if webSocket newConf /= webSocket (webConf s)
+          if webSockets newConf /= webSockets (webConf s)
             then do
-              terminateThread Nothing (listenerTid s)
-                              (killThread $ listenerTid s)
-              closeSocket . webSocket $ webConf s
-              newListener <- forkListener chan sem (webSocket newConf)
+              killListeners (listenerTids s)
+              mapM_ closeSocket [ sk | sk <- webSockets (webConf s)
+                                     , sk `notElem` webSockets newConf ]
+              newListeners <- forkListeners chan sem (webSockets newConf)
               signal
-              loop s { webConf = newConf, listenerTid = newListener
-                     , deadListeners = S.insert (listenerTid s)
-                                                (deadListeners s) }
+              loop s { webConf = newConf, listenerTids = newListeners
+                     , deadListeners = M.keysSet (listenerTids s) `S.union`
+                                       deadListeners s }
             else signal >> loop s { webConf = newConf }
 
         Terminate reason -> do
           log Info "Terminating web server."
-          terminateThread Nothing (listenerTid s) (killThread $ listenerTid s)
+          killListeners (listenerTids s)
           if M.null (handlers s)
             then do
               pending <- drainMsgChan chan
@@ -250,13 +251,14 @@ startWebServer initConf = do
             else loop s { terminateReason = Just reason }
 
         Exit t reason
-          | t == listenerTid s ->
+          | Just sock <- M.lookup t (listenerTids s) ->
               if isNothing (terminateReason s)
                 then do
                   log Warn "The web listener thread exited unexpectedly: "
                            (show reason) "; restarting."
-                  newListener <- forkListener chan sem (webSocket $ webConf s)
-                  loop s { listenerTid = newListener }
+                  newListener <- forkListener chan sem sock
+                  loop s { listenerTids = M.insert newListener sock .
+                                          M.delete t $ listenerTids s }
                 else loop s
           | t `S.member` deadListeners s ->
               loop s { deadListeners = S.delete t (deadListeners s) }
@@ -279,6 +281,17 @@ startWebServer initConf = do
     maxPerClient = 8
     handlerTimeout = 10 * 10^(6 :: Int)
     busyHandlerTimeout = 5 * 10^(6 :: Int)
+
+-- | Fork a thread accepting connections on each listening socket.
+forkListeners :: MsgChan WebMessage -> QSem -> [Socket]
+              -> IO (M.Map ThreadId Socket)
+forkListeners chan sem socks =
+  M.fromList `fmap` mapM (\sk -> (\t -> (t, sk)) `fmap` forkListener chan sem sk)
+                         socks
+
+-- | Stop the listener threads.
+killListeners :: M.Map ThreadId Socket -> IO ()
+killListeners = mapM_ (\t -> terminateThread Nothing t (killThread t)) . M.keys
 
 -- | Fork the thread accepting connections on the listening socket.
 forkListener :: MsgChan WebMessage -> QSem -> Socket -> IO ThreadId

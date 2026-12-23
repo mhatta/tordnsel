@@ -494,7 +494,7 @@ tcp = TestCase $ do
   tcpAddr <- getSocketName tcpListener
   udp <- socket AF_INET Datagram 0
   tcpConns <- newTCPConnections
-  server <- forkIO $ runTCPServer tcpConns (dnsConf udp) { dnsTCPSocket = tcpListener }
+  server <- forkIO $ runTCPServer tcpConns (dnsConf udp) { dnsTCPSockets = [tcpListener] }
   let open1 = do
         c3 <- socket AF_INET Stream 0
         connect c3 tcpAddr
@@ -537,8 +537,8 @@ query name qt = Message 0x1234 False StandardQuery False False True False
 
 dnsConf :: Socket -> DNSConfig
 dnsConf sock = DNSConfig
-  { dnsSocket = sock
-  , dnsTCPSocket = sock
+  { dnsSockets = [sock]
+  , dnsTCPSockets = [sock]
   , dnsAuthZone = authZone
   , dnsMyName = toName ["ns","example","com"]
   , dnsSOA = SOA zone ttl (toName ["ns","example","com"])

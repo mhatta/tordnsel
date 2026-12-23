@@ -92,7 +92,7 @@ module TorDNSEL.DNS.Internals (
   , badVersRCode
   ) where
 
-import Control.Concurrent (forkIO, killThread)
+import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Concurrent.STM
   (atomically, newTBQueueIO, readTBQueue, writeTBQueue, isFullTBQueue)
 import qualified Control.Exception as E
@@ -136,12 +136,15 @@ runServer
   :: Socket -> (Int -> Int -> IO ()) -> (SockAddr -> Message -> IO (Maybe Message))
   -> IO ()
 runServer sock stats handler =
-  runServerWith sock stats (\addr -> return . Just $ handler addr)
+  runServerWith [sock] stats (\addr -> return . Just $ handler addr)
 
--- | 'runServer', deciding as each datagram arrives, from its source alone,
--- whether to answer it at all, and with which handler.
+-- | 'runServer' on any number of bound UDP sockets (e.g. one IPv4 and one
+-- IPv6), deciding as each datagram arrives, from its source alone, whether
+-- to answer it at all, and with which handler. Answers go out of the socket
+-- the query came in on.
 --
--- One thread receives datagrams and queues them; 'udpWorkers' threads take
+-- One thread per socket receives datagrams and queues them; 'udpWorkers'
+-- threads take
 -- them from the queue, decode them, and answer them. A slow query holds up
 -- one worker, not every query behind it. The receiving thread asks @admit@
 -- about each datagram first, so that ones we'd drop anyway (e.g. from a
@@ -152,47 +155,53 @@ runServer sock stats handler =
 -- received, with nothing sent. The workers are killed when this returns or
 -- is interrupted.
 runServerWith
-  :: Socket -> (Int -> Int -> IO ())
+  :: [Socket] -> (Int -> Int -> IO ())
   -> (SockAddr -> IO (Maybe (Message -> IO (Maybe Message))))
   -> IO ()
-runServerWith sock stats admit = do
+runServerWith [] _ _ = forever $ threadDelay maxBound
+runServerWith (sock0:socks) stats admit = do
   queue <- newTBQueueIO (fromIntegral udpQueueLength)
   E.bracket (replicateM udpWorkers . forkIO $ worker queue)
-            (mapM_ killThread) $ \_ -> forever $ do
-    (pkt,addr) <- NSB.recvFrom sock 4096
-    -- Ignore datagrams from privileged ports: legitimate resolvers never
-    -- use them, and answering them would let us be used in reflection
-    -- attacks against services such as chargen or echo.
-    handler <- case sourcePort addr of
-      Just port | port >= 1024 -> admit addr `E.catch` \e ->
-        case E.fromException e of
-          Just (E.SomeAsyncException _) -> E.throwIO e
-          Nothing                       -> return Nothing
-      _ -> return Nothing
-    queued <- case handler of
-      Nothing -> return False
-      Just h -> atomically $ do
-        full <- isFullTBQueue queue
-        unless full $ writeTBQueue queue (pkt,addr,h)
-        return (not full)
-    unless queued $ stats (B.length pkt) 0
+            (mapM_ killThread) $ \_ ->
+    -- The first socket is served in this thread, so that an exception there
+    -- reaches the caller, and the others' threads are killed with it.
+    E.bracket (mapM (forkIO . receive queue) socks) (mapM_ killThread) $ \_ ->
+      receive queue sock0
   where
+    receive queue sock = forever $ do
+     (pkt,addr) <- NSB.recvFrom sock 4096
+     -- Ignore datagrams from privileged ports: legitimate resolvers never
+     -- use them, and answering them would let us be used in reflection
+     -- attacks against services such as chargen or echo.
+     handler <- case sourcePort addr of
+       Just port | port >= 1024 -> admit addr `E.catch` \e ->
+         case E.fromException e of
+           Just (E.SomeAsyncException _) -> E.throwIO e
+           Nothing                       -> return Nothing
+       _ -> return Nothing
+     queued <- case handler of
+       Nothing -> return False
+       Just h -> atomically $ do
+         full <- isFullTBQueue queue
+         unless full $ writeTBQueue queue (sock,pkt,addr,h)
+         return (not full)
+     unless queued $ stats (B.length pkt) 0
     worker queue = forever $ do
-      (pkt,addr,h) <- atomically $ readTBQueue queue
-      outBytes <- answer h (decodeQuery $ Packet pkt) addr
+      (sock,pkt,addr,h) <- atomically $ readTBQueue queue
+      outBytes <- answer sock h (decodeQuery $ Packet pkt) addr
       stats (B.length pkt) outBytes
     -- A failure answering one query mustn't take its worker with it (and
     -- leave the queue with fewer workers): count it as nothing sent.
-    answer h msg addr = handleQuery h msg addr `E.catch` \e ->
+    answer sock h msg addr = handleQuery sock h msg addr `E.catch` \e ->
       case E.fromException e of
         Just (E.SomeAsyncException _) -> E.throwIO e
         Nothing                       -> return 0
-    handleQuery h (Just query) sockAddr = do
+    handleQuery sock h (Just query) sockAddr = do
       response <- h query
       case response of
         Just r  -> sendMessageTo sock (udpPayloadLimit query) r sockAddr
         Nothing -> return 0
-    handleQuery _ _ _ = return 0
+    handleQuery _ _ _ _ = return 0
     sourcePort (SockAddrInet port _)      = Just (fromIntegral port :: Int)
     sourcePort (SockAddrInet6 port _ _ _) = Just (fromIntegral port)
     sourcePort _                          = Nothing

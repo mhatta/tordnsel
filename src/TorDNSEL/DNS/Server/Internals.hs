@@ -77,8 +77,8 @@ import TorDNSEL.Util
 -- | The DNS server configuration.
 data DNSConfig
   = DNSConfig
-  { dnsSocket   :: !Socket         -- ^ The server's bound UDP socket.
-  , dnsTCPSocket :: !Socket        -- ^ The server's listening TCP socket.
+  { dnsSockets    :: ![Socket]     -- ^ The server's bound UDP sockets.
+  , dnsTCPSockets :: ![Socket]     -- ^ The server's listening TCP sockets.
   , dnsAuthZone :: !DomainName     -- ^ The zone we're authoritative for.
   , dnsMyName   :: !DomainName     -- ^ The domain name where we're located.
   , dnsSOA      :: !ResourceRecord -- ^ Our SOA record.
@@ -100,7 +100,7 @@ data DNSConfig
 
 instance Eq DNSConfig where
   x == y = all (\(===) -> x === y)
-    [ eq dnsSocket, eq dnsTCPSocket, eq dnsAuthZone, eq dnsMyName, eq dnsSOA
+    [ eq dnsSockets, eq dnsTCPSockets, eq dnsAuthZone, eq dnsMyName, eq dnsSOA
     , eq dnsNS, eq dnsA, eq dnsLists, eq dnsRateLimit, eq dnsClientSubnet ]
     where
       eq :: Eq b => (a -> b) -> a -> a -> Bool
@@ -148,7 +148,7 @@ startDNSServer initConf = do
       -- counted across restarts.
       tcp <- forkIO . restore $ runTCPServer conns conf
       r <- E.tryJust fromExitSignal . restore $
-             runServerWith (dnsSocket conf) (dnsByteStats conf)
+             runServerWith (dnsSockets conf) (dnsByteStats conf)
                            (dnsUDPAdmit limiter conf)
       killThread tcp
       case r of
@@ -159,10 +159,11 @@ startDNSServer initConf = do
             -- Connections still being served would answer from the old
             -- config. Close them; clients will reconnect.
             closeTCPConnections conns
-          when (dnsSocket conf /= dnsSocket newConf) $
-            closeSocket $ dnsSocket conf
-          when (dnsTCPSocket conf /= dnsTCPSocket newConf) $
-            closeSocket $ dnsTCPSocket conf
+          -- Sockets the new config doesn't use any more.
+          mapM_ closeSocket [ sk | sk <- dnsSockets conf
+                                 , sk `notElem` dnsSockets newConf ]
+          mapM_ closeSocket [ sk | sk <- dnsTCPSockets conf
+                                 , sk `notElem` dnsTCPSockets newConf ]
           signal
           loop limiter conns restore newConf
         Left (_,Terminate reason) -> do
@@ -196,44 +197,53 @@ terminateDNSServer mbWait (DNSServer tid) =
 -- only 'tcpBusyIdleTimeout' when more than half the connections are in use
 -- (RFC 7766, section 6.2.3).
 runTCPServer :: TCPConnections -> DNSConfig -> IO ()
-runTCPServer (TCPConnections active threads) conf = do
-  let reserve addr = atomicModifyIORef' active $ \(n, perNet) ->
-        case reserveConn maxTCPConnectionsPerNetwork addr perNet of
-          Just perNet' | n < maxTCPConnections -> ((n + 1, perNet'), True)
-          _                                    -> ((n, perNet), False)
-      release addr = atomicModifyIORef' active $ \(n, perNet) ->
-        ((n - 1, releaseConn addr perNet), ())
-      idle = do
-        (n, _) <- readIORef active
-        return $ if 2 * n > maxTCPConnections then tcpBusyIdleTimeout
-                                              else tcpIdleTimeout
-  forever $ do
-    r <- E.try . accept $ dnsTCPSocket conf
-    case r of
-      -- E.g. too many open files. Don't spin.
-      Left (e :: E.IOException) -> do
-        log Warn "Accepting a DNS connection over TCP failed: " e
-        threadDelay 1000000
-      Right (sock, addr) -> do
-        ok <- reserve addr
-        if not ok
-          then closeSocket sock
-          else do
-            let done = closeSocket sock >> release addr
-                serve = serveTCPConnection sock addr idle
-                          maxTCPQueriesPerConnection
-                          (dnsByteStats conf) (dnsHandler conf)
-            -- The thread registers itself before it can be interrupted, so
-            -- that closeTCPConnections finds it.
-            _ <- E.mask_ (C.forkIOWithUnmask $ \unmask -> do
-                   tid <- C.myThreadId
-                   atomicModifyIORef' threads $ \ts -> (S.insert tid ts, ())
-                   unmask (ignoreErrors serve) `E.finally` do
-                     atomicModifyIORef' threads $ \ts -> (S.delete tid ts, ())
-                     done)
-                   `E.onException` done
-            return ()
+runTCPServer (TCPConnections active threads) conf =
+  -- One thread accepts on each listening socket; they're killed with this
+  -- one.
+  case dnsTCPSockets conf of
+    [] -> forever $ threadDelay maxBound
+    l0 : ls -> E.bracket (mapM (C.forkIO . acceptOn) ls) (mapM_ C.killThread)
+                         (const $ acceptOn l0)
   where
+    reserve addr = atomicModifyIORef' active $ \(n, perNet) ->
+      case reserveConn maxTCPConnectionsPerNetwork addr perNet of
+        Just perNet' | n < maxTCPConnections -> ((n + 1, perNet'), True)
+        _                                    -> ((n, perNet), False)
+    release addr = atomicModifyIORef' active $ \(n, perNet) ->
+      ((n - 1, releaseConn addr perNet), ())
+    idle = do
+      (n, _) <- readIORef active
+      return $ if 2 * n > maxTCPConnections then tcpBusyIdleTimeout
+                                            else tcpIdleTimeout
+
+    acceptOn listener = forever $ do
+      r <- E.try $ accept listener
+      case r of
+        -- E.g. too many open files. Don't spin.
+        Left (e :: E.IOException) -> do
+          log Warn "Accepting a DNS connection over TCP failed: " e
+          threadDelay 1000000
+        Right (sock, addr) -> do
+          ok <- reserve addr
+          if not ok
+            then closeSocket sock
+            else do
+              let done = closeSocket sock >> release addr
+                  serve = serveTCPConnection sock addr idle
+                            maxTCPQueriesPerConnection
+                            (dnsByteStats conf) (dnsHandler conf)
+              -- The thread registers itself before it can be interrupted,
+              -- so that closeTCPConnections finds it.
+              _ <- E.mask_ (C.forkIOWithUnmask $ \unmask -> do
+                     tid <- C.myThreadId
+                     atomicModifyIORef' threads $ \ts -> (S.insert tid ts, ())
+                     unmask (ignoreErrors serve) `E.finally` do
+                       atomicModifyIORef' threads $ \ts ->
+                         (S.delete tid ts, ())
+                       done)
+                     `E.onException` done
+              return ()
+
     -- A connection that fails (e.g. the client resets it) concerns no-one
     -- else.
     ignoreErrors io = io `E.catch` \(_ :: E.IOException) -> return ()

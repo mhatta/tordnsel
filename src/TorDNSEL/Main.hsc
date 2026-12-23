@@ -70,7 +70,7 @@ import Prelude hiding (log)
 import Control.Concurrent (rtsSupportsBoundThreads)
 import Control.Concurrent.Chan (Chan, newChan, readChan, writeChan)
 import qualified Control.Exception as E
-import Control.Monad (when, liftM, forM, forM_, mplus)
+import Control.Monad (when, liftM, forM, forM_, mplus, unless)
 import Control.Monad.Fix (fix)
 import Control.Monad.State.Strict (StateT, runStateT, liftIO, get, put)
 import Data.Bits ((.&.), (.|.))
@@ -175,12 +175,12 @@ data State = State
   , dnsServer           :: DNSServer -- ^ The DNS server thread.
   , exitTestListeners   :: Map SockAddr (Maybe Socket)
                             -- ^ Listening exit test sockets.
-  , dnsListener         :: Socket -- ^ The DNS socket (UDP).
-  , dnsTCPListener      :: Socket -- ^ The listening DNS socket (TCP).
+  , dnsListener         :: [Socket] -- ^ The DNS sockets (UDP).
+  , dnsTCPListener      :: [Socket] -- ^ The listening DNS sockets (TCP).
   , webServer           :: Maybe WebServer
                             -- ^ The web interface thread, if enabled.
-  , httpListener        :: Maybe Socket
-                            -- ^ The listening HTTP socket, if enabled.
+  , httpListener        :: [Socket]
+                            -- ^ The listening HTTP sockets (none: disabled).
   , deadThreads         :: Set ThreadId
                             -- ^ Dead threads linked to the main thread.
   }
@@ -285,20 +285,17 @@ main = do
     ((`createFileExclusively` 0o644) `liftMb` cfPIDFile conf)
     (exitPrint Can'tCreate . cat "Opening PID file failed: ")
 
-  log Notice "Opening DNS listener on " (cfDNSListenAddress conf) '.'
-  dnsSocks <- catchIO
-    (bindDNSSockets $ cfDNSListenAddress conf)
-    (\e -> exitPrint (bindErrorCode e) $
-             cat "Opening DNS listener on " (cfDNSListenAddress conf)
-                 " failed: " e)
+  dnsSocks <- fmap unzip . forM (cfDNSListenAddress conf) $ \addr -> do
+    log Notice "Opening DNS listener on " addr '.'
+    catchIO (bindDNSSockets addr)
+      (\e -> exitPrint (bindErrorCode e) $
+               cat "Opening DNS listener on " addr " failed: " e)
 
-  httpSock <- case cfHTTPListenAddress conf of
-    Nothing -> return Nothing
-    Just addr -> do
-      log Notice "Opening HTTP listener on " addr '.'
-      fmap Just . catchIO (bindListeningTCPSocket addr) $ \e ->
-        exitPrint (bindErrorCode e) $
-          cat "Opening HTTP listener on " addr " failed: " e
+  httpSock <- forM (cfHTTPListenAddress conf) $ \addr -> do
+    log Notice "Opening HTTP listener on " addr '.'
+    catchIO (bindListeningTCPSocket addr) $ \e ->
+      exitPrint (bindErrorCode e) $
+        cat "Opening HTTP listener on " addr " failed: " e
 
   testListeners <- case cfTestConfig conf of
     Nothing -> return M.empty
@@ -353,8 +350,8 @@ verifyConfig args =
 
 -- | Install signal handlers, start children of the main thread, and enter the
 -- main message-processing loop. Exit if we fail to start any threads.
-runMainThread :: StaticState -> Map SockAddr (Maybe Socket) -> (Socket, Socket)
-              -> Maybe Socket -> Config -> IO ()
+runMainThread :: StaticState -> Map SockAddr (Maybe Socket)
+              -> ([Socket], [Socket]) -> [Socket] -> Config -> IO ()
 runMainThread static initTestListeners (initDNSListener, initDNSTCPListener)
               initHTTPListener initConf = do
   mainChan <- newChan
@@ -389,7 +386,8 @@ runMainThread static initTestListeners (initDNSListener, initDNSTCPListener)
       `E.onException` cleanup'
     dns <- startDNSServer
              (mkDNSServerConfig initDNSListener initDNSTCPListener initConf)
-    web <- (startWebServer . mkWebConfig initConf) `liftMb` initHTTPListener
+    web <- if null initHTTPListener then return Nothing
+           else Just `fmap` startWebServer (mkWebConfig initConf initHTTPListener)
     return $ State (Just initLogger) (Just initReconfig) (Just stats) netState
                    dns initTestListeners initDNSListener initDNSTCPListener
                    web initHTTPListener S.empty
@@ -526,10 +524,10 @@ handleMessage mainChan static conf s (Exit tid reason)
         mkDNSServerConfig (dnsListener s) (dnsTCPListener s) conf
       return (conf, s { dnsServer = newDNSServer })
   | Just web <- webServer s, tid == threadId web
-  , Just sock <- httpListener s = do
+  , socks@(_:_) <- httpListener s = do
       log Warn "The web server thread exited unexpectedly: "
                (show reason) "; restarting."
-      newWebServer <- startWebServer $ mkWebConfig conf sock
+      newWebServer <- startWebServer $ mkWebConfig conf socks
       return (conf, s { webServer = Just newWebServer })
   | tid `S.member` deadThreads s
   = return (conf, s { deadThreads = S.delete tid (deadThreads s) })
@@ -549,11 +547,11 @@ bindDNSSockets addr =
 
 -- | Return the DNS server config given the DNS sockets (UDP and listening
 -- TCP) and the 'Config'.
-mkDNSServerConfig :: Socket -> Socket -> Config -> DNSConfig
-mkDNSServerConfig dnsSock dnsTCPSock conf =
+mkDNSServerConfig :: [Socket] -> [Socket] -> Config -> DNSConfig
+mkDNSServerConfig dnsSocks dnsTCPSocks conf =
   DNSConfig
-    { dnsSocket = dnsSock
-    , dnsTCPSocket = dnsTCPSock
+    { dnsSockets = dnsSocks
+    , dnsTCPSockets = dnsTCPSocks
     , dnsAuthZone = DomainName $ reverse authLabels
     , dnsMyName = cfDomainName conf
     , dnsSOA = SOA (cfZoneOfAuthority conf) ttl (cfDomainName conf)
@@ -567,10 +565,10 @@ mkDNSServerConfig dnsSock dnsTCPSock conf =
     , dnsRespStats = incrementResponses }
   where DomainName authLabels = cfZoneOfAuthority conf
 
--- | Return the web interface config given the listening HTTP socket.
-mkWebConfig :: Config -> Socket -> WebConfig
-mkWebConfig conf sock = WebConfig
-  { webSocket = sock
+-- | Return the web interface config given the listening HTTP sockets.
+mkWebConfig :: Config -> [Socket] -> WebConfig
+mkWebConfig conf socks = WebConfig
+  { webSockets = socks
   , webLists = cfExitLists conf
   , webPublicAddress = cfHTTPPublicAddress conf
   , webTrustedProxies = cfHTTPTrustedProxies conf
@@ -691,18 +689,29 @@ reconfigureDNSListenerAndServer
   -> StateT State IO ()
 reconfigureDNSListenerAndServer static oldConf newConf errorRespond = do
   when (cfDNSListenAddress oldConf /= cfDNSListenAddress newConf) $ do
-    log Notice "Opening DNS listener on " (cfDNSListenAddress newConf) '.'
-    r <- liftIO . E.try $ bindDNSSockets $ cfDNSListenAddress newConf
-    case r of
-      Left (e :: E.IOException) -> do
-        errorRespond $
-          cat "Opening DNS listener on " (cfDNSListenAddress newConf)
-              " failed: " e "; exiting gracefully."
-        s <- get
-        liftIO $ terminateProcess (bindErrorCode e) static s Nothing
-      Right (sock, tcpSock) -> do
-        log Notice "Closing DNS listener on " (cfDNSListenAddress oldConf) '.'
-        modify' $ \s -> s { dnsListener = sock, dnsTCPListener = tcpSock }
+    -- Keep the sockets of addresses we still listen on; open the others.
+    s0 <- get
+    let old = zip (cfDNSListenAddress oldConf)
+                  (zip (dnsListener s0) (dnsTCPListener s0))
+    socks <- forM (cfDNSListenAddress newConf) $ \addr ->
+      case lookup addr old of
+        Just pair -> return pair
+        Nothing -> do
+          log Notice "Opening DNS listener on " addr '.'
+          r <- liftIO . E.try $ bindDNSSockets addr
+          case r of
+            Left (e :: E.IOException) -> do
+              errorRespond $ cat "Opening DNS listener on " addr
+                                 " failed: " e "; exiting gracefully."
+              s <- get
+              liftIO $ terminateProcess (bindErrorCode e) static s Nothing
+            Right pair -> return pair
+    forM_ [ a | a <- cfDNSListenAddress oldConf
+              , a `notElem` cfDNSListenAddress newConf ] $ \a ->
+      log Notice "Closing DNS listener on " a '.'
+    -- The DNS server closes the sockets it no longer uses when reconfigured.
+    modify' $ \s -> s { dnsListener = map fst socks
+                      , dnsTCPListener = map snd socks }
   s <- get
   r <- liftIO . E.tryJust syncExceptions $
           reconfigureDNSServer
@@ -723,22 +732,24 @@ reconfigureHTTPListenerAndServer
   -> StateT State IO ()
 reconfigureHTTPListenerAndServer static oldConf newConf errorRespond = do
   s <- get
-  case (cfHTTPListenAddress newConf, httpListener s, webServer s) of
+  case (cfHTTPListenAddress newConf, webServer s) of
     -- disabled
-    (Nothing, mbSock, mbWeb) -> do
+    ([], mbWeb) -> do
       whenJust mbWeb $ \web -> do
         liftIO $ terminateWebServer Nothing web
         modify' $ \s' -> s' { deadThreads = S.insert (threadId web)
                                                      (deadThreads s') }
-      whenJust mbSock $ \sock -> do
+      unless (null (httpListener s)) $ do
         log Notice "Closing HTTP listener."
-        liftIO . ignoreIOExn $ closeSocket sock
-      modify' $ \s' -> s' { webServer = Nothing, httpListener = Nothing }
-    -- enabled, possibly on a new address
-    (Just addr, mbSock, mbWeb) -> do
-      sock <- case mbSock of
-        Just sock | cfHTTPListenAddress oldConf == Just addr -> return sock
-        _ -> do
+        liftIO $ mapM_ (ignoreIOExn . closeSocket) (httpListener s)
+      modify' $ \s' -> s' { webServer = Nothing, httpListener = [] }
+    -- enabled, possibly on new addresses
+    (addrs, mbWeb) -> do
+      -- Keep the sockets of addresses we still listen on; open the others.
+      let old = zip (cfHTTPListenAddress oldConf) (httpListener s)
+      socks <- forM addrs $ \addr -> case lookup addr old of
+        Just sock -> return sock
+        Nothing -> do
           log Notice "Opening HTTP listener on " addr '.'
           r <- liftIO . E.try $ bindListeningTCPSocket addr
           case r of
@@ -747,25 +758,27 @@ reconfigureHTTPListenerAndServer static oldConf newConf errorRespond = do
                                  " failed: " e "; exiting gracefully."
               get >>= \s' -> liftIO $ terminateProcess (bindErrorCode e)
                                                        static s' Nothing
-            Right sock -> do
-              -- An old web server closes its old listener when reconfigured
-              -- with the new one; without a server, close it ourselves.
-              when (isNothing mbWeb) $
-                whenJust mbSock $ liftIO . ignoreIOExn . closeSocket
-              return sock
+            Right sock -> return sock
+      forM_ [ a | a <- cfHTTPListenAddress oldConf, a `notElem` addrs ] $ \a ->
+        log Notice "Closing HTTP listener on " a '.'
+      -- An old web server closes the listeners it no longer uses when
+      -- reconfigured; without a server, close them ourselves.
+      when (isNothing mbWeb) . liftIO $
+        mapM_ (ignoreIOExn . closeSocket)
+              [ sk | sk <- httpListener s, sk `notElem` socks ]
       case mbWeb of
         Nothing -> do
-          web <- liftIO . startWebServer $ mkWebConfig newConf sock
-          modify' $ \s' -> s' { webServer = Just web, httpListener = Just sock }
+          web <- liftIO . startWebServer $ mkWebConfig newConf socks
+          modify' $ \s' -> s' { webServer = Just web, httpListener = socks }
         Just web -> do
           r <- liftIO . E.tryJust syncExceptions $
-                 reconfigureWebServer (const $ mkWebConfig newConf sock) web
+                 reconfigureWebServer (const $ mkWebConfig newConf socks) web
           case r of
             Left e -> do
               errorRespond $ cat "Reconfiguring web server failed: " e
                                  "; exiting gracefully."
               get >>= liftIO . flip (terminateProcess IOError static) Nothing
-            Right _ -> modify' $ \s' -> s' { httpListener = Just sock }
+            Right _ -> modify' $ \s' -> s' { httpListener = socks }
   where
     ignoreIOExn = (`catchIO` \_ -> return ())
 
@@ -783,11 +796,10 @@ terminateProcess status static s mbWait = do
       log Info "Closing exit test listener on " addr '.'
       ignoreIOExn $ closeSocket sock
   log Info "Closing DNS listener."
-  ignoreIOExn . closeSocket $ dnsListener s
-  ignoreIOExn . closeSocket $ dnsTCPListener s
-  whenJust (httpListener s) $ \sock -> do
+  mapM_ (ignoreIOExn . closeSocket) (dnsListener s ++ dnsTCPListener s)
+  unless (null (httpListener s)) $ do
     log Info "Closing HTTP listener."
-    ignoreIOExn $ closeSocket sock
+    mapM_ (ignoreIOExn . closeSocket) (httpListener s)
   log Info "Closing statistics listener."
   ignoreIOExn . closeSocket $ statsSocket static
   log Info "Closing reconfigure listener."

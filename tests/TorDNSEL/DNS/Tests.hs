@@ -197,7 +197,7 @@ udpAdmitTest = do
                 | otherwise = return . Just $ \msg ->
                     return $ Just msg { msgQR = True }
       ask s = NSB.sendTo s (unPacket (encodeMessage q)) addr
-  t <- forkIO $ runServerWith server (\_ _ -> return ()) admit
+  t <- forkIO $ runServerWith [server] (\_ _ -> return ()) admit
   forM_ [1 .. 50 :: Int] $ \_ -> ask bad
   _ <- ask good
   goodReply <- timeout 1000000 (NSB.recvFrom good 4096)

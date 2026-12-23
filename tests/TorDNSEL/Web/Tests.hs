@@ -125,7 +125,7 @@ limits = do
   listen listener 32
   addr <- getSocketName listener
   web <- startWebServer
-           (WebConfig listener M.empty Nothing (return ()) [] [] (return ""))
+           (WebConfig [listener] M.empty Nothing (return ()) [] [] (return ""))
   let openFrom src = do
         c <- socket AF_INET Stream 0
         bind c (SockAddrInet 0 (htonl $ ip src))
@@ -171,7 +171,7 @@ terminateAfterRequest = mapM_ (const once) [1 .. 50 :: Int]
       listen listener 8
       addr <- getSocketName listener
       web <- startWebServer
-               (WebConfig listener M.empty Nothing (return ()) [] [] (return ""))
+               (WebConfig [listener] M.empty Nothing (return ()) [] [] (return ""))
       c <- socket AF_INET Stream 0
       connect c addr
       NSB.sendAll c "GET /api/v1/lists HTTP/1.0\r\n\r\n"
@@ -225,7 +225,7 @@ json = TestCase $
 endpoints :: IO ()
 endpoints = do
   sock <- socket AF_INET Stream 0
-  let conf = WebConfig sock lists Nothing (return ()) [] []
+  let conf = WebConfig [sock] lists Nothing (return ()) [] []
                        (return "tordnsel_up 1\n")
       get' path client = handleRequest conf now networkState client local
         (maybe (error "bad request") id $ parseRequest $

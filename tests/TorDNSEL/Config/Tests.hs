@@ -25,7 +25,7 @@ import Test.HUnit (Test(..), (@=?))
 import TorDNSEL.Config.Internals
 import TorDNSEL.AddressPattern (AddressPattern(..))
 import TorDNSEL.Main (supplementaryGroups)
-import TorDNSEL.Util (hush)
+import TorDNSEL.Util (hush, htonl)
 
 tests = TestList . map TestCase $
   [ Just config @=? hush (parseConfigFile configFile)
@@ -51,6 +51,14 @@ tests = TestList . map TestCase $
                   M.insert "dnslistenaddress" "unix:/run/dns" config)
   , Nothing @=? fmap cfHTTPListenAddress (hush . makeConfig $
                   M.insert "httplistenaddress" "unix:/run/http" config)
+  -- listening on IPv4 and IPv6 at once
+  , Just [ SockAddrInet 53 (htonl 0x7f000001)
+         , SockAddrInet6 53 0 (0, 0, 0, 1) 0 ]
+      @=? fmap cfDNSListenAddress (hush . makeConfig $
+            M.insert "dnslistenaddress" "127.0.0.1:53\n[::1]:53" config)
+  , Nothing @=? fmap cfDNSListenAddress (hush . makeConfig $
+                  M.insert "dnslistenaddress" "127.0.0.1:53\n127.0.0.1:53" config)
+  , Just [] @=? fmap cfHTTPListenAddress (hush (makeConfig config))
   -- exit test addresses to ignore (given twice, joined by a newline), and
   -- whether to require the Running flag; neither has to be given
   , Just ([Net4 0x64400000 0xffc00000, Net4 0xc0000221 0xffffffff], True)

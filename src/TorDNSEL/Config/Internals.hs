@@ -25,6 +25,7 @@ module TorDNSEL.Config.Internals (
   , knownConfigItems
   , makeConfig
   , multiValuedConfigItems
+  , maxListenAddresses
   , staticConfigOptionsChanged
   , copyStaticConfigOptions
   , toItem
@@ -46,7 +47,7 @@ import Prelude hiding (log)
 import Control.Arrow ((***), second)
 import Control.Concurrent.MVar
 import qualified Control.Exception as E
-import Control.Monad (liftM, liftM2, ap, forever, join)
+import Control.Monad (liftM, liftM2, ap, forever, join, when)
 import Control.Monad.Except (MonadError(..))
 import Control.Monad.Fix (fix)
 import System.Timeout (timeout)
@@ -79,7 +80,9 @@ import TorDNSEL.Util
 data Config = Config
   { cfStateDirectory      :: FilePath -- ^ Where to store exit test results.
   , cfRuntimeDirectory    :: FilePath -- ^ Where to place Unix domain sockets.
-  , cfDNSListenAddress    :: SockAddr -- ^ Address to bind the DNS listener.
+    -- | Addresses to bind the DNS listeners (UDP and TCP) to: at least one,
+    -- at most 'maxListenAddresses'.
+  , cfDNSListenAddress    :: [SockAddr]
     -- | Address to connect to the Tor controller interface.
   , cfTorControlAddress   :: SockAddr
     -- | Address Tor is listening on for SOCKS connections, through which we
@@ -102,8 +105,9 @@ data Config = Config
   , cfPIDFile             :: Maybe FilePath -- ^ Where to record our PID.
     -- | Named destination lists for \"list\" queries (query type 2).
   , cfExitLists           :: NamedLists
-    -- | Address to bind the web interface's HTTP listener, if enabled.
-  , cfHTTPListenAddress   :: Maybe SockAddr
+    -- | Addresses to bind the web interface's HTTP listeners to (none: the
+    -- web interface is disabled), at most 'maxListenAddresses'.
+  , cfHTTPListenAddress   :: [SockAddr]
     -- | The public address and port at which clients reach the web
     -- interface, if it differs from the listening address (e.g. behind NAT).
   , cfHTTPPublicAddress   :: Maybe (HostAddress, Port)
@@ -169,7 +173,11 @@ knownConfigItems
 multiValuedConfigItems :: Set ByteString
 multiValuedConfigItems = S.fromList . map toItem $
   [ "ExitList", "HTTPTrustedProxy", "HTTPMetricsAllowFrom"
-  , "ExitTestIgnoreAddress" ]
+  , "ExitTestIgnoreAddress", "DNSListenAddress", "HTTPListenAddress" ]
+
+-- | The most addresses DNSListenAddress or HTTPListenAddress may give.
+maxListenAddresses :: Int
+maxListenAddresses = 8
 
 -- | Merge in default config options, check for missing options, and parse
 -- individual config values.
@@ -178,7 +186,7 @@ makeConfig conf =
   return Config `app`
     "StateDirectory" `app`
     "RuntimeDirectory" `ap`
-    listenAddress "DNSListenAddress" `app`
+    listenAddresses "DNSListenAddress" `app`
     "TorControlAddress" `app`
     "TorSocksAddress" `app`
     "ZoneOfAuthority" `app`
@@ -195,8 +203,7 @@ makeConfig conf =
     "ChangeRootDirectory" `app`
     "PIDFile" `app`
     "ExitList" `ap`
-    (parse (B.pack "HTTPListenAddress") conf' >>=
-       maybe (return Nothing) (fmap Just . checkInet "HTTPListenAddress")) `app`
+    listenAddresses "HTTPListenAddress" `app`
     "HTTPPublicAddress" `ap`
     rateLimit `app`
     "HTTPTrustedProxy" `app`
@@ -217,8 +224,21 @@ makeConfig conf =
       , "RequireRunningFlag"  ~> "False" ]
     (~>) = (,)
     f `app` addr = f `ap` parse (B.pack addr) conf'
-    -- We listen for DNS and HTTP on IP addresses only.
-    listenAddress item = parse (B.pack item) conf' >>= checkInet item
+    -- We listen for DNS and HTTP on IP addresses only: any number of them
+    -- (one per line, as for other options given more than once), up to
+    -- maxListenAddresses, without repeats.
+    listenAddresses item = case M.lookup (B.map toLower (B.pack item)) conf' of
+      Nothing -> return []
+      Just val -> do
+        addrs <- mapM (\v -> parse (B.pack item) (M.singleton (B.map toLower
+                                (B.pack item)) v) >>= checkInet item)
+                      (filter (not . B.null) (B.lines val))
+        when (length addrs > maxListenAddresses) $
+          throwError $ cat "\"" item "\" may be given at most "
+                           maxListenAddresses " times."
+        when (length (L.nub addrs) /= length addrs) $
+          throwError $ cat "\"" item "\" gives the same address twice."
+        return addrs
     checkInet item a@(SockAddrUnix _) = throwError $
       cat "Parsing \"" item "\" failed: " (show a)
           " is a Unix socket; an IP address and port are needed."

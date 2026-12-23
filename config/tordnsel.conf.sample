@@ -40,9 +40,11 @@
 
 ## Bind the name server to this IP address and port (UDP and TCP). If you
 ## want to bind to all interfaces, you might set the address to "0.0.0.0";
-## IPv6 addresses go in brackets, e.g. "[::]:53". The ports are bound before
-## dropping privileges. Leave it commented to use the default.
+## IPv6 addresses go in brackets, e.g. "[::]:53". To serve IPv4 and IPv6,
+## give it twice (up to 8 times). The ports are bound before dropping
+## privileges. Leave it commented to use the default.
 #DNSListenAddress 127.0.0.1:53
+#DNSListenAddress [::1]:53
 
 ## Answer at most this many queries per second over UDP from each client
 ## network (IPv4 /24, IPv6 /56); see the man page. 0 means no limit; TCP and
@@ -120,9 +122,11 @@
 ##   /api/v1/ip-port?ip=IP1&port=PORT&dest=IP2  /api/v1/list?ip=IP&list=NAME
 ##   /api/v1/me?ip=IP&port=PORT  /api/ip  /torbulkexitlist  /exit-addresses
 
-## Serve HTTP on this address and TCP port. It is bound before dropping
-## privileges. The interface is disabled unless this is set.
+## Serve HTTP on this address and TCP port (may be given up to 8 times, e.g.
+## for IPv4 and IPv6). It is bound before dropping privileges. The interface
+## is disabled unless this is set.
 #HTTPListenAddress 127.0.0.1:8080
+#HTTPListenAddress [::1]:8080
 
 ## The address and port at which clients reach the HTTP interface, if
 ## different from HTTPListenAddress (behind NAT or a port redirection).
