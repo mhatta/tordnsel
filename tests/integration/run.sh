@@ -101,6 +101,12 @@ dns() { # dns NAME [TYPE [DIG-OPTIONS...]] -> "STATUS answers..."
          END { print s a }'
 }
 
+# nibbles IPV6-ADDRESS -> the address as RFC 5782 (and ip6.arpa) writes it
+nibbles() {
+  python3 -c 'import ipaddress, sys
+print(".".join(reversed(ipaddress.ip_address(sys.argv[1]).packed.hex())))' "$1"
+}
+
 http() { curl -s --noproxy '*' "http://127.0.0.1:$http_port$1"; }
 
 log "Preparing chutney in $work."
@@ -256,6 +262,17 @@ check "exit C, port 6667, client subnet 10.200.0.1/32" "NOERROR 127.0.0.2" \
 check "TTL 0" "0" \
   "$(dig +noall +answer -p "$dns_port" @127.0.0.1 11.0.200.10.6667.me.$z | awk '{print $2}')"
 
+echo "DNS, IPv6 (from the descriptors)"
+exit_a6=$(nibbles 2001:db8::11) exit_c6=$(nibbles 2001:db8::13)
+dest6=$(nibbles 2001:db8:ffff::7)
+check "exit C"                              "NOERROR 127.0.0.2" "$(dns $exit_c6.$z)"
+check "exit A, which doesn't exit to IPv6"  "NXDOMAIN"          "$(dns $exit_a6.$z)"
+check "exit C, port 443"                    "NOERROR 127.0.0.2" "$(dns $exit_c6.443.$dest6.ip-port.$z)"
+check "exit C, port 80 rejected"            "NXDOMAIN"          "$(dns $exit_c6.80.$dest6.ip-port.$z)"
+check "exit C, to an IPv4 destination"      "NXDOMAIN"          "$(dns $exit_c6.443.7.100.51.198.ip-port.$z)"
+check "the RFC 5782 test address"           "NOERROR 127.0.0.2" "$(dns $(nibbles ::ffff:127.0.0.2).$z)"
+check "empty non-terminal, not NXDOMAIN"    "NOERROR"           "$(dns 1.0.0.2.$z)"
+
 echo "DNS, misc"
 check "outside our zone"                    "REFUSED"           "$(dns example.org)"
 check "EDNS(0) is echoed" "udp: 1232" \
@@ -279,6 +296,9 @@ check "/api/v1/list" \
   "$(http '/api/v1/list?ip=10.200.0.13&list=ircnet')"
 check "/torbulkexitlist" "10.200.0.11 10.200.0.12 10.200.0.99" \
   "$(http '/torbulkexitlist?ip=198.51.100.7&port=80' | tr '\n' ' ' | sed 's/ $//')"
+check "/torbulkexitlist, family=6" "2001:db8::13" "$(http '/torbulkexitlist?family=6')"
+check "/api/v1/ip-port, IPv6" '"listed":true' \
+  "$(http '/api/v1/ip-port?ip=2001:db8::13&port=443&dest=2001:db8:ffff::7' | grep -o '"listed":true')"
 check "/exit-addresses lists three exits" "3" \
   "$(http /exit-addresses | grep -c '^ExitNode')"
 check "/api/v1/exit lists exit C" '"listed":true' \

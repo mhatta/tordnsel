@@ -7,6 +7,8 @@
 # - exit B advertises 10.200.0.12 but exits from 10.200.0.99
 # - exit C advertises 10.200.0.13, exits from it, and only permits
 #   connections to 10.200.0.0/16:6667 and *:443
+# - the exits also advertise IPv6 addresses, 2001:db8::1{1,2,3}, but only
+#   exit C exits to IPv6 (to port 443)
 # - a client whose control and SOCKS ports TorDNSEL uses
 #
 # Exit C is configured as a non-exit relay that turns ExitRelay back on, so
@@ -17,11 +19,20 @@
 Authority = Node(tag="a", authority=True, relay=True,
                  extra_raw_torrc="TestingDirAuthVoteExit *\n")
 ExitA = Node(tag="ea", relay=True, exit=True, ip="10.200.0.11",
-             extra_raw_torrc="OutboundBindAddressExit 10.200.0.11\n")
+             extra_raw_torrc="OutboundBindAddressExit 10.200.0.11\n"
+                             "ORPort [2001:db8::11]:5911 NoListen\n"
+                             "AssumeReachableIPv6 1\n"
+                             "IPv6Exit 0\n")
 ExitB = Node(tag="eb", relay=True, exit=True, ip="10.200.0.12",
-             extra_raw_torrc="OutboundBindAddressExit 10.200.0.99\n")
+             extra_raw_torrc="OutboundBindAddressExit 10.200.0.99\n"
+                             "ORPort [2001:db8::12]:5911 NoListen\n"
+                             "AssumeReachableIPv6 1\n"
+                             "IPv6Exit 0\n")
 ExitC = Node(tag="ec", relay=True, ip="10.200.0.13",
              extra_raw_torrc="ExitRelay 1\n"
+                             "ORPort [2001:db8::13]:5913 NoListen\n"
+                             "AssumeReachableIPv6 1\n"
+                             "IPv6Exit 1\n"
                              "ExitPolicyRejectPrivate 0\n"
                              "ExitPolicy accept 10.200.0.0/16:6667\n"
                              "ExitPolicy accept *:443\n"

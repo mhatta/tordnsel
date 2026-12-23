@@ -5,7 +5,8 @@
 addresses, one client), runs TorDNSEL against the client with active exit
 testing, and checks the DNS and HTTP answers, including that an exit whose
 traffic leaves from an address other than the advertised one is found by
-active testing.
+active testing. The exits also advertise IPv6 addresses, for checking the IPv6
+answers; nothing uses those addresses, so the host needs no IPv6.
 
 ```sh
 git clone https://gitlab.torproject.org/tpo/core/chutney.git

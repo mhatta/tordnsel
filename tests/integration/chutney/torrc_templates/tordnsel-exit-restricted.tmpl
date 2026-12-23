@@ -1,5 +1,10 @@
 ${include:relay-non-exit.tmpl}
 ExitRelay 1
+# Advertise an IPv6 address (not listened on, so the host needs no IPv6) and
+# exit to IPv6.
+ORPort [2001:db8::13]:5913 NoListen
+AssumeReachableIPv6 1
+IPv6Exit 1
 ExitPolicyRejectPrivate 0
 ExitPolicy accept 10.200.0.0/16:6667
 ExitPolicy accept *:443

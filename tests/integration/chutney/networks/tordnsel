@@ -6,6 +6,8 @@
 #   active testing can discover
 # - exit C advertises 10.200.0.13, exits from it, and only permits
 #   connections to 10.200.0.0/16:6667 and *:443
+# - the exits also advertise IPv6 addresses, 2001:db8::1{1,2,3}, but only
+#   exit C exits to IPv6 (to port 443)
 # - a client whose control and SOCKS ports TorDNSEL uses
 #
 # The 10.200.0.0/24 addresses must be configured on the loopback interface
@@ -13,9 +15,11 @@
 # address when the destination is in 127.0.0.0/8.
 Authority = Node(tag="a", authority=1, relay=1, torrc="authority.tmpl")
 ExitA = Node(tag="ea", relay=1, exit=1, torrc="tordnsel-exit.tmpl",
-             ip="10.200.0.11", exit_bind="10.200.0.11")
+             ip="10.200.0.11", exit_bind="10.200.0.11",
+             exit_ip6="2001:db8::11")
 ExitB = Node(tag="eb", relay=1, exit=1, torrc="tordnsel-exit.tmpl",
-             ip="10.200.0.12", exit_bind="10.200.0.99")
+             ip="10.200.0.12", exit_bind="10.200.0.99",
+             exit_ip6="2001:db8::12")
 ExitC = Node(tag="ec", relay=1, exit=1, torrc="tordnsel-exit-restricted.tmpl",
              ip="10.200.0.13", exit_bind="10.200.0.13")
 Client = Node(tag="c", client=1, torrc="tordnsel-client.tmpl")
