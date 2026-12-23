@@ -32,7 +32,8 @@ import Data.Binary.Get (runGet, skip)
 
 import TorDNSEL.DNS.Internals
 
-tests = TestList $ TestCase udpWorkersTest : TestCase udpAdmitTest : map TestCase (
+tests = TestList $ TestCase udpWorkersTest : TestCase udpAdmitTest
+                 : TestCase udpSocketFailure : map TestCase (
   [ Just q @=? decodeMessage query
   , Just r @=? decodeMessage aResponse
   , Just r' @=? decodeMessage soaResponse
@@ -205,6 +206,23 @@ udpAdmitTest = do
   killThread t
   mapM_ close [server, good, bad]
   (True, False) @=? (isJust goodReply, isJust badReply)
+
+-- | A server that can't receive on one of its sockets ends, rather than go on
+-- without answering there.
+udpSocketFailure :: IO ()
+udpSocketFailure = do
+  let lo = SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1))
+      mk = do s <- socket AF_INET Datagram 0; bind s lo; return s
+  good <- mk
+  broken <- mk
+  close broken
+  r <- timeout 2000000 . E.try $
+         runServerWith [good, broken] (\_ _ -> return ()) (\_ -> return Nothing)
+  close good
+  case r of
+    Just (Left (_ :: E.IOException)) -> return ()
+    Just (Right ())                  -> fail "the server returned"
+    Nothing                          -> fail "the server went on"
 
 -- | A slow query, or one whose handler fails, doesn't hold up the others.
 udpWorkersTest :: IO ()

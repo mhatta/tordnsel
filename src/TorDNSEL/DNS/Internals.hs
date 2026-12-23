@@ -92,7 +92,8 @@ module TorDNSEL.DNS.Internals (
   , badVersRCode
   ) where
 
-import Control.Concurrent (forkIO, killThread, threadDelay)
+import Control.Concurrent
+  (forkIOWithUnmask, killThread, myThreadId, threadDelay, throwTo)
 import Control.Concurrent.STM
   (atomically, newTBQueueIO, readTBQueue, writeTBQueue, isFullTBQueue)
 import qualified Control.Exception as E
@@ -161,11 +162,20 @@ runServerWith
 runServerWith [] _ _ = forever $ threadDelay maxBound
 runServerWith (sock0:socks) stats admit = do
   queue <- newTBQueueIO (fromIntegral udpQueueLength)
-  E.bracket (replicateM udpWorkers . forkIO $ worker queue)
+  parent <- myThreadId
+  -- bracket forks its threads with exceptions masked; unmask them, so that
+  -- they can be killed at any time.
+  let fork io = forkIOWithUnmask $ \unmask -> unmask io
+      -- A socket we can't receive on any more ends the server, whichever
+      -- socket it is, for the caller to deal with; otherwise the server
+      -- would go on without answering there.
+      receiveFor sock = receive queue sock `E.catch` \e ->
+        case E.fromException e of
+          Just E.ThreadKilled -> return ()
+          _                   -> throwTo parent (e :: E.SomeException)
+  E.bracket (replicateM udpWorkers . fork $ worker queue)
             (mapM_ killThread) $ \_ ->
-    -- The first socket is served in this thread, so that an exception there
-    -- reaches the caller, and the others' threads are killed with it.
-    E.bracket (mapM (forkIO . receive queue) socks) (mapM_ killThread) $ \_ ->
+    E.bracket (mapM (fork . receiveFor) socks) (mapM_ killThread) $ \_ ->
       receive queue sock0
   where
     receive queue sock = forever $ do

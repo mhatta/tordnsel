@@ -147,9 +147,12 @@ startDNSServer initConf = do
       -- restarted whenever we're reconfigured. The connections it serves are
       -- counted across restarts.
       tcp <- forkIO . restore $ runTCPServer conns conf
-      r <- E.tryJust fromExitSignal . restore $
-             runServerWith (dnsSockets conf) (dnsByteStats conf)
-                           (dnsUDPAdmit limiter conf)
+      r <- (E.tryJust fromExitSignal . restore $
+              runServerWith (dnsSockets conf) (dnsByteStats conf)
+                            (dnsUDPAdmit limiter conf))
+             -- We're about to be replaced by a new server: leave it the
+             -- listening sockets.
+             `E.onException` (killThread tcp >> closeTCPConnections conns)
       killThread tcp
       case r of
         Left (_,Reconfigure reconf signal) -> do
@@ -202,9 +205,11 @@ runTCPServer (TCPConnections active threads) conf =
   -- one.
   case dnsTCPSockets conf of
     [] -> forever $ threadDelay maxBound
-    l0 : ls -> E.bracket (mapM (C.forkIO . acceptOn) ls) (mapM_ C.killThread)
+    l0 : ls -> E.bracket (mapM (fork . acceptOn) ls) (mapM_ C.killThread)
                          (const $ acceptOn l0)
   where
+    fork io = C.forkIOWithUnmask $ \unmask -> unmask io
+
     reserve addr = atomicModifyIORef' active $ \(n, perNet) ->
       case reserveConn maxTCPConnectionsPerNetwork addr perNet of
         Just perNet' | n < maxTCPConnections -> ((n + 1, perNet'), True)
@@ -216,7 +221,11 @@ runTCPServer (TCPConnections active threads) conf =
       return $ if 2 * n > maxTCPConnections then tcpBusyIdleTimeout
                                             else tcpIdleTimeout
 
-    acceptOn listener = forever $ do
+    -- Masked, so that being killed (on reconfiguration) between accepting a
+    -- connection and handing it to its thread doesn't lose the socket or
+    -- leave the connection counted for good. Waiting for one can still be
+    -- interrupted.
+    acceptOn listener = forever . E.mask_ $ do
       r <- E.try $ accept listener
       case r of
         -- E.g. too many open files. Don't spin.
@@ -234,7 +243,7 @@ runTCPServer (TCPConnections active threads) conf =
                             (dnsByteStats conf) (dnsHandler conf)
               -- The thread registers itself before it can be interrupted,
               -- so that closeTCPConnections finds it.
-              _ <- E.mask_ (C.forkIOWithUnmask $ \unmask -> do
+              _ <- (C.forkIOWithUnmask $ \unmask -> do
                      tid <- C.myThreadId
                      atomicModifyIORef' threads $ \ts -> (S.insert tid ts, ())
                      unmask (ignoreErrors serve) `E.finally` do
