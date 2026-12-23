@@ -81,13 +81,11 @@ import qualified Control.Exception as E
 import Control.Monad (when, forever, unless, join)
 import Control.Monad.Fix (fix)
 import qualified Data.ByteString.Char8 as B
-import Data.Bits ((.&.))
 import Data.ByteString (ByteString)
 import Data.Char (chr, digitToInt, isHexDigit, toLower, toUpper, isDigit)
 import qualified Data.Map as M
-import Data.Maybe (isJust, isNothing, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
 import qualified Data.Set as S
-import Data.Word (Word32)
 import Data.Time.Clock.POSIX (POSIXTime, getPOSIXTime)
 import Data.IORef (IORef, newIORef, readIORef, atomicModifyIORef')
 import System.IO.Unsafe (unsafePerformIO)
@@ -98,6 +96,7 @@ import Network.Socket.ByteString (recv, sendAll)
 import System.Timeout (timeout)
 
 import TorDNSEL.AddressPattern
+import TorDNSEL.ConnLimit
 import TorDNSEL.Control.Concurrent.Link
 import TorDNSEL.Control.Concurrent.Util
 import TorDNSEL.Directory (Descriptor(..), encodeBase16RouterID)
@@ -154,9 +153,9 @@ data WebState = WebState
   { webConf         :: !WebConfig
   , listenerTid     :: !ThreadId
     -- | Running handlers and the client each one serves.
-  , handlers        :: !(M.Map ThreadId ClientKey)
-    -- | How many handlers each client has.
-  , perClient       :: !(M.Map ClientKey Int)
+  , handlers        :: !(M.Map ThreadId SockAddr)
+    -- | How many handlers each client network has.
+  , perClient       :: !ConnCounts
     -- | Listener threads we killed ourselves, whose exit signals we ignore.
   , deadListeners   :: !(S.Set ThreadId)
   , terminateReason :: !(Maybe ExitReason) }
@@ -171,7 +170,8 @@ startWebServer initConf = do
   tid <- forkLinkIO $ do
     setTrapExit $ (writeMsgChan chan .) . Exit
     initListener <- forkListener chan sem (webSocket initConf)
-    flip fix (WebState initConf initListener M.empty M.empty S.empty Nothing) $
+    flip fix (WebState initConf initListener M.empty emptyConnCounts S.empty
+                       Nothing) $
      \loop (!s) -> do
       message <- readMsgChan chan
       case message of
@@ -181,10 +181,10 @@ startWebServer initConf = do
               closeSocket client `E.finally` signalQSem sem
               loop s
         NewClient client addr
-          -- One client may not take all the handlers (except a reverse proxy
-          -- we trust, which speaks for many).
+          -- One client network may not take all the handlers (except a
+          -- reverse proxy we trust, which speaks for many).
           | not (trusted addr)
-          , M.findWithDefault 0 key (perClient s) >= maxPerClient -> do
+          , Nothing <- reserveConn maxPerClient addr (perClient s) -> do
               log Debug "Web client " addr " has too many connections."
               closeSocket client `E.finally` signalQSem sem
               loop s
@@ -194,23 +194,29 @@ startWebServer initConf = do
               -- less time to send their request, so that ones that hold
               -- connections open without sending anything are let go
               -- sooner.
-              waitForHead | 2 * M.size (handlers s) > maxHandlers =
-                              busyHeadTimeout
+              busy = 2 * M.size (handlers s) > maxHandlers
+              waitForHead | busy      = busyHeadTimeout
                           | otherwise = headTimeout
+              -- ... and less time in all, so that ones that don't read
+              -- their answer don't hold a handler for long either.
+              allowed | busy      = busyHandlerTimeout
+                      | otherwise = handlerTimeout
           handler <- forkLinkIO . (`E.finally` signalQSem sem) .
                        (`E.finally` closeSocket client) $ do
             webRequestStats conf
-            r <- E.try . timeout handlerTimeout $
+            r <- E.try . timeout allowed $
                    serveClient conf waitForHead client addr
             case r of
               Left (e :: E.IOException) ->
                 log Debug "Error serving web client " addr ": " e
               Right Nothing -> log Debug "Web client " addr " timed out."
               Right _ -> return ()
-          loop s { handlers = M.insert handler key (handlers s)
-                 , perClient = M.insertWith (+) key 1 (perClient s) }
-          where key = clientKey addr
-                trusted = maybe False (matchesAny (webTrustedProxies (webConf s)))
+          loop s { handlers = M.insert handler addr (handlers s)
+                 , perClient = if trusted addr then perClient s
+                               else fromMaybe (perClient s) $
+                                      reserveConn maxPerClient addr
+                                                  (perClient s) }
+          where trusted = maybe False (matchesAny (webTrustedProxies (webConf s)))
                           . hostAddressOf
 
         Reconfigure reconf signal -> do
@@ -254,11 +260,13 @@ startWebServer initConf = do
                 else loop s
           | t `S.member` deadListeners s ->
               loop s { deadListeners = S.delete t (deadListeners s) }
-          | Just key <- M.lookup t (handlers s) -> do
+          | Just addr <- M.lookup t (handlers s) -> do
               let remaining = M.delete t (handlers s)
-                  perClient' = M.update (\n -> if n <= 1 then Nothing
-                                                        else Just (n - 1))
-                                        key (perClient s)
+                  trusted = maybe False
+                              (matchesAny (webTrustedProxies (webConf s)))
+                              (hostAddressOf addr)
+                  perClient' | trusted   = perClient s
+                             | otherwise = releaseConn addr (perClient s)
               case terminateReason s of
                 Just r | M.null remaining -> exit r
                 _ -> loop s { handlers = remaining, perClient = perClient' }
@@ -270,23 +278,7 @@ startWebServer initConf = do
     maxHandlers = 128
     maxPerClient = 8
     handlerTimeout = 10 * 10^(6 :: Int)
-
--- | Who a client is, for limiting connections per client: its network, as
--- for the DNS server's limits, a /24 for IPv4 and a /56 for IPv6. Counting
--- single addresses would let anyone with a handful of IPv4 addresses, or one
--- IPv6 network (which holds more addresses than we have handlers), take
--- every handler.
-data ClientKey = Client4 !HostAddress | Client6 !Word32 !Word32 | OtherClient
-  deriving (Eq, Ord)
-
-clientKey :: SockAddr -> ClientKey
-clientKey (SockAddrInet _ a)                       = Client4 (net4 (ntohl a))
-clientKey (SockAddrInet6 _ _ (0, 0, 0xffff, a) _)  = Client4 (net4 a)
-clientKey (SockAddrInet6 _ _ (a, b, _, _) _)       = Client6 a (b .&. 0xffffff00)
-clientKey _                                        = OtherClient
-
-net4 :: HostAddress -> HostAddress
-net4 = (.&. 0xffffff00)
+    busyHandlerTimeout = 5 * 10^(6 :: Int)
 
 -- | Fork the thread accepting connections on the listening socket.
 forkListener :: MsgChan WebMessage -> QSem -> Socket -> IO ThreadId

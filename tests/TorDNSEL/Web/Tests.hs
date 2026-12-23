@@ -26,6 +26,7 @@ import Test.HUnit (Test(..), (@=?), (@?), (@?=))
 
 
 import TorDNSEL.AddressPattern
+import TorDNSEL.ConnLimit
 import TorDNSEL.ExitList
 import TorDNSEL.Fixtures
 import TorDNSEL.Util
@@ -35,7 +36,38 @@ import TorDNSEL.NetworkState.Types (NetworkState(..), emptyNetworkState)
 
 tests :: Test
 tests = TestList [ requests, json, TestCase endpoints, TestCase limits
-                 , TestCase terminateAfterRequest, TestCase bulkCaching ]
+                 , TestCase terminateAfterRequest, TestCase bulkCaching
+                 , TestCase connLimits ]
+
+-- | Connections are counted in nested client networks: a /24 and a /16 for
+-- IPv4, a /56, a /48 and a /32 for IPv6.
+connLimits :: IO ()
+connLimits = do
+  let v4 a = SockAddrInet 80 (htonl $ ip a)
+      v6 a b = SockAddrInet6 80 0 (a, b, 0, 1) 0
+      fill c addrs = foldl (\c' x -> c' >>= reserveConn 2 x) (Just c) addrs
+  -- two from one /24, and no more
+  let Just c1 = fill emptyConnCounts [v4 "192.0.2.1", v4 "192.0.2.2"]
+  Nothing @=? (const () <$> reserveConn 2 (v4 "192.0.2.3") c1)
+  -- the same /16 has room for eight in all
+  let Just c2 = fill c1 [ v4 (show3 n) | n <- [3, 4, 5, 6, 7, 8 :: Int] ]
+      show3 n = B.pack ("192.0." ++ show n ++ ".1")
+  Nothing @=? (const () <$> reserveConn 2 (v4 "192.0.9.1") c2)
+  Just () @=? (const () <$> reserveConn 2 (v4 "198.51.100.1") c2)
+  -- an IPv4-mapped address counts as IPv4
+  Nothing @=? (const () <$>
+    reserveConn 2 (SockAddrInet6 80 0 (0, 0, 0xffff, ip "192.0.2.9") 0) c1)
+  -- IPv6: /56s in one /48 share four, /48s in one /32 share eight
+  let Just c3 = fill emptyConnCounts
+                  [v6 0x20010db8 0x00010000, v6 0x20010db8 0x00010100,
+                   v6 0x20010db8 0x00010200, v6 0x20010db8 0x00010300]
+  Nothing @=? (const () <$> reserveConn 2 (v6 0x20010db8 0x00010400) c3)
+  Just () @=? (const () <$> reserveConn 2 (v6 0x20010db8 0x00020000) c3)
+  -- releasing them all leaves nothing counted
+  let c4 = foldr releaseConn c3
+             [v6 0x20010db8 0x00010000, v6 0x20010db8 0x00010100,
+              v6 0x20010db8 0x00010200, v6 0x20010db8 0x00010300]
+  0 @=? connCountsSize c4
 
 -- | The bulk lists are kept for a while, for as long as the network state
 -- stays the same, each query apart; and only those are.

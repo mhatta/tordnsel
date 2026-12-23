@@ -67,6 +67,7 @@ library
   exposed-modules:  TorDNSEL.AddressPattern
                     TorDNSEL.Config
                     TorDNSEL.Config.Internals
+                    TorDNSEL.ConnLimit
                     TorDNSEL.Control.Concurrent.Future
                     TorDNSEL.Control.Concurrent.Link
                     TorDNSEL.Control.Concurrent.Link.Internals

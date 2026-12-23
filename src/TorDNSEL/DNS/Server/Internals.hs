@@ -61,6 +61,7 @@ import Data.Word (Word32)
 import Network.Socket (Socket, HostAddress, SockAddr(..), accept)
 import Control.Concurrent (threadDelay)
 
+import TorDNSEL.ConnLimit
 import TorDNSEL.Control.Concurrent.Link
 import TorDNSEL.Control.Concurrent.Util
 import TorDNSEL.DNS
@@ -177,23 +178,22 @@ terminateDNSServer mbWait (DNSServer tid) =
 
 -- | Accept connections on the TCP socket and serve each in its own thread
 -- ('serveTCPConnection'): at most 'maxTCPConnections' at a time, and at most
--- 'maxTCPConnectionsPerNetwork' from one client network (as for 'rateKey'),
--- so that one client can't take them all. Connections beyond that are closed
+-- 'maxTCPConnectionsPerNetwork' from one client network, a few times that
+-- from the larger networks around it (see "TorDNSEL.ConnLimit"), so that
+-- one client can't take them all. Connections beyond that are closed
 -- right away; clients will retry. Connections are closed after
 -- 'maxTCPQueriesPerConnection' queries, or when idle for 'tcpIdleTimeout', or
 -- only 'tcpBusyIdleTimeout' when more than half the connections are in use
 -- (RFC 7766, section 6.2.3).
 runTCPServer :: (forall a. IO a -> IO a) -> DNSConfig -> IO ()
 runTCPServer restore conf = do
-  active <- newIORef (0 :: Int, M.empty :: M.Map RateKey Int)
-  let reserve key = atomicModifyIORef' active $ \(n, perNet) ->
-        let k = M.findWithDefault 0 key perNet
-        in if n >= maxTCPConnections || k >= maxTCPConnectionsPerNetwork
-             then ((n, perNet), False)
-             else ((n + 1, M.insert key (k + 1) perNet), True)
-      release key = atomicModifyIORef' active $ \(n, perNet) ->
-        ((n - 1, M.update (\k -> if k <= 1 then Nothing else Just (k - 1))
-                           key perNet), ())
+  active <- newIORef (0 :: Int, emptyConnCounts)
+  let reserve addr = atomicModifyIORef' active $ \(n, perNet) ->
+        case reserveConn maxTCPConnectionsPerNetwork addr perNet of
+          Just perNet' | n < maxTCPConnections -> ((n + 1, perNet'), True)
+          _                                    -> ((n, perNet), False)
+      release addr = atomicModifyIORef' active $ \(n, perNet) ->
+        ((n - 1, releaseConn addr perNet), ())
       idle = do
         (n, _) <- readIORef active
         return $ if 2 * n > maxTCPConnections then tcpBusyIdleTimeout
@@ -206,12 +206,11 @@ runTCPServer restore conf = do
         log Warn "Accepting a DNS connection over TCP failed: " e
         threadDelay 1000000
       Right (sock, addr) -> do
-        let key = rateKey addr
-        ok <- reserve key
+        ok <- reserve addr
         if not ok
           then closeSocket sock
           else do
-            let done = closeSocket sock >> release key
+            let done = closeSocket sock >> release addr
                 serve = serveTCPConnection sock addr idle
                           maxTCPQueriesPerConnection
                           (dnsByteStats conf) (dnsHandler conf)
@@ -227,7 +226,8 @@ runTCPServer restore conf = do
 maxTCPConnections :: Int
 maxTCPConnections = 128
 
--- | How many of them may come from one client network.
+-- | How many of them may come from one client network (an IPv4 /24 or an
+-- IPv6 /56).
 maxTCPConnectionsPerNetwork :: Int
 maxTCPConnectionsPerNetwork = 8
 
