@@ -1,3 +1,46 @@
+0.6.0 - 2026-12-23
+  o New (IPv6):
+    - Exits are listed at the IPv6 addresses their descriptors advertise
+      (or-address lines), for the ports their IPv6 exit policy summaries
+      (ipv6-policy lines) accept. A relay without an ipv6-policy line
+      doesn't exit to IPv6. Exit tests are still made over IPv4 only, so
+      an exit whose IPv6 traffic leaves from another address isn't found
+      at it.
+    - DNS queries may give IPv6 addresses in RFC 5782's nibble format (32
+      labels of one hex digit, least significant first), in the "exit",
+      "ip-port" and "me" forms. An IPv6 exit address can only reach IPv6
+      destinations, and only the port matters for those: "ip-port" needs
+      two IPv6 addresses, "me" an IPv6 client (or IPv6 client subnet), and
+      there are no IPv6 "list" queries. ::ffff:7f00:2 is always listed.
+    - The web interface takes IPv6 addresses wherever it takes IP
+      addresses, and /api/ip answers IPv6 clients. /torbulkexitlist gives
+      IPv4 addresses only, as before, unless asked with family=6 or
+      family=any (or for an IPv6 ip).
+    - DNSListenAddress and HTTPListenAddress may be given up to 8 times,
+      so that one server can answer over IPv4 and IPv6.
+    - HTTPTrustedProxy, HTTPMetricsAllowFrom and ExitTestIgnoreAddress
+      take IPv6 networks (2001:db8::/32), not only single IPv6 addresses.
+      IPv6 ones in ExitTestIgnoreAddress have no effect yet, and say so.
+    - tordnsel_exit_addresses has a family label ("ipv4", "ipv6").
+
+  o Robustness (from the audit of 0.5.0):
+    - DNS: while the rate limit tracks the most client networks it will
+      (100,000), queries from other networks share a bucket with their
+      wider network (an IPv4 /16 or an IPv6 /32, at four times the rate,
+      up to 25,000 of them) rather than all being treated as over the
+      limit, so that a flood spoofed from many networks doesn't get every
+      new legitimate client half dropped.
+
+  o Upgrading:
+    - Nothing is needed to keep serving IPv4 as before. To serve IPv6
+      clients, add a DNSListenAddress (and HTTPListenAddress) for an IPv6
+      address, e.g. [::]:53, next to the IPv4 one.
+    - Prometheus queries on tordnsel_exit_addresses now see two series;
+      use tordnsel_exit_addresses{family="ipv4"} for the old number.
+    - DNS names made of five to 31 labels of one hex digit each below the
+      zone are now empty non-terminals (prefixes of IPv6 nibble names)
+      rather than nonexistent.
+
 0.5.1 - 2026-12-23
   o Security (from an audit of 0.5.0):
     - Web interface: /torbulkexitlist?ip=...&port=... walked every relay

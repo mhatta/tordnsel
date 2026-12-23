@@ -66,13 +66,24 @@ See [ChangeLog](ChangeLog).
   rate-limit UDP before queueing; count TCP connections across
   reconfiguration; ignore descriptors from the future
 
+## Done in 0.6.0
+
+- [x] IPv6 from descriptors: list exits at the IPv6 addresses their
+  descriptors advertise (`or-address`), by their `ipv6-policy` summaries
+- [x] accept nibble-format IPv6 addresses in queries (RFC 5782), over DNS
+  and HTTP
+- [x] "me" queries and `/api/ip` from IPv6 hosts
+- [x] listen on several addresses (IPv4 and IPv6) for DNS and HTTP
+- [x] IPv6 networks in address patterns; wider rate limit buckets when the
+  table is full; exit addresses by family in the metrics
+
 ## Still to do
 
-- [ ] IPv6
-  - [ ] list exits' IPv6 exit addresses (descriptors' `or-address` lines and
-    `ipv6-policy` summaries; IPv6 exit tests need an IPv6 test listener)
-  - [ ] accept nibble-format IPv6 addresses in queries (RFC 5782)
-  - [ ] "me" queries and `/api/ip` from IPv6 hosts
+- [ ] IPv6 exit tests (an IPv6 test listener and destination; SOCKS requests
+  for IPv6 addresses; IPv6 lines in the stored results;
+  `ExitTestIgnoreAddress` for IPv6). Check first that `.exit` mapping works
+  for IPv6 destinations and how `SocksPort`'s `IPv6Traffic` defaults
+- [ ] a per-client request rate limit for the web interface
 - [ ] stop exit tests from listing addresses that aren't the exit's own
   (an exit chooses where a test is answered from, so this needs more than
   seeing an address twice; until then, `ExitTestIgnoreAddress` and the

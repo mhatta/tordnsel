@@ -68,6 +68,23 @@ Answers are sent with a TTL of 0 so that resolvers don't share them.
 
 `127.0.0.2` is always listed, for testing your setup (RFC 5782).
 
+### IPv6
+
+The addresses in these queries may also be IPv6 addresses, written as RFC 5782
+says: 32 labels of one hex digit each, least significant first, as in
+`ip6.arpa`. E.g. 2001:db8::14 is
+
+```
+4.1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.exitlist.example.com
+```
+
+A relay is listed at the IPv6 address its descriptor advertises if its IPv6
+exit policy summary (`ipv6-policy`) accepts connections to the port asked
+about (or to some port, for the "exit" form). An IPv6 exit address can only
+reach IPv6 destinations, and relays summarise their IPv6 exit policies by port
+only, so "ip-port" needs two IPv6 addresses, "me" needs an IPv6 client, and
+there are no IPv6 "list" queries. `::ffff:7f00:2` is always listed.
+
 ### HTTP interface
 
 The HTTP interface (enabled with `HTTPListenAddress`) serves the same data:
@@ -81,8 +98,11 @@ The HTTP interface (enabled with `HTTPListenAddress`) serves the same data:
 | `GET /api/v1/exit?ip=IP` | "exit" query, with the relays' fingerprints and where the address comes from |
 | `GET /metrics` | Prometheus metrics, for `HTTPMetricsAllowFrom` clients |
 | `GET /api/ip` | `{"IsTor":...,"IP":...}` like check.torproject.org |
-| `GET /torbulkexitlist[?ip=IP[&port=PORT]]` | Exit addresses, one per line |
+| `GET /torbulkexitlist[?ip=IP[&port=PORT]][&family=4\|6\|any]` | Exit addresses, one per line (IPv4 unless `family` says otherwise) |
 | `GET /exit-addresses` | Results of active exit tests |
+
+The addresses may be IPv4 or IPv6, as for DNS. To serve DNS or HTTP over both
+IPv4 and IPv6, give `DNSListenAddress` or `HTTPListenAddress` twice.
 
 Behind a reverse proxy, set `HTTPTrustedProxy` to the proxy's address so that
 `/api/ip` and `/api/v1/me` see the real client (from `X-Forwarded-For`), and
@@ -200,5 +220,6 @@ DNS and HTTP answers. See [tests/integration/README.md](tests/integration/README
 
 ## Limitations
 
-Only IPv4 is covered: exits' IPv6 addresses are not listed and queries can only
-name IPv4 addresses. DNS is served over UDP only. See [TODO.md](TODO.md).
+Exits are listed at IPv6 addresses only as their descriptors advertise them:
+exit tests are made over IPv4 only, so an exit whose IPv6 traffic leaves from
+another address isn't found at it. See [TODO.md](TODO.md).
