@@ -408,7 +408,8 @@ tcp = TestCase $ do
   listen tcpListener 32
   tcpAddr <- getSocketName tcpListener
   udp <- socket AF_INET Datagram 0
-  server <- forkIO $ runTCPServer id (dnsConf udp) { dnsTCPSocket = tcpListener }
+  tcpConns <- newTCPConnections
+  server <- forkIO $ runTCPServer tcpConns (dnsConf udp) { dnsTCPSocket = tcpListener }
   let open1 = do
         c3 <- socket AF_INET Stream 0
         connect c3 tcpAddr
@@ -424,8 +425,19 @@ tcp = TestCase $ do
           Left (_ :: E.IOException) -> False
   opens <- mapM isOpen conns
   (replicate maxTCPConnectionsPerNetwork True ++ [False]) @=? opens
+  -- the connections are counted until they're closed, also after the
+  -- server stops accepting (as when it's reconfigured)
+  killThread server
+  n <- tcpConnectionCount tcpConns
+  maxTCPConnectionsPerNetwork @=? n
+  closeTCPConnections tcpConns
+  threadDelay 200000
+  n' <- tcpConnectionCount tcpConns
+  0 @=? n'
+  closed <- mapM isOpen (take 1 conns)
+  [False] @=? closed
   mapM_ close conns
-  killThread server >> close tcpListener >> close udp
+  close tcpListener >> close udp
   where
     recvN c n = go n []
       where go 0 acc = return . Just . B.concat $ reverse acc

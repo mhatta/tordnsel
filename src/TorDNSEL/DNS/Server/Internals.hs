@@ -55,11 +55,13 @@ import Data.ByteString (ByteString)
 import Data.Char (toLower, toUpper, isDigit)
 import qualified Data.List as L
 import qualified Data.Map as M
+import qualified Data.Set as S
 import Data.Maybe (isJust, isNothing)
 import Data.Time.Clock.POSIX (POSIXTime, getPOSIXTime)
 import Data.Word (Word32)
 import Network.Socket (Socket, HostAddress, SockAddr(..), accept)
 import Control.Concurrent (threadDelay)
+import qualified Control.Concurrent as C
 
 import TorDNSEL.ConnLimit
 import TorDNSEL.Control.Concurrent.Link
@@ -134,13 +136,17 @@ startDNSServer :: DNSConfig -> IO DNSServer
 startDNSServer initConf = do
   log Info "Starting DNS server."
   limiter <- newIORef emptyRateLimiter
-  fmap DNSServer . forkLinkIO $ E.mask $ \restore -> loop limiter restore initConf
+  conns <- newTCPConnections
+  fmap DNSServer . forkLinkIO $ E.mask $ \restore ->
+    loop limiter conns restore initConf
   where
-    loop :: IORef RateLimiter -> (forall a. IO a -> IO a) -> DNSConfig -> IO ()
-    loop limiter restore conf = do
+    loop :: IORef RateLimiter -> TCPConnections -> (forall a. IO a -> IO a)
+         -> DNSConfig -> IO ()
+    loop limiter conns restore conf = do
       -- The TCP server runs in its own thread for the current config, and is
-      -- restarted whenever we're reconfigured.
-      tcp <- forkIO . restore $ runTCPServer restore conf
+      -- restarted whenever we're reconfigured. The connections it serves are
+      -- counted across restarts.
+      tcp <- forkIO . restore $ runTCPServer conns conf
       r <- E.tryJust fromExitSignal . restore $
              runServerWith (dnsSocket conf) (dnsByteStats conf)
                            (dnsUDPAdmit limiter conf)
@@ -148,18 +154,22 @@ startDNSServer initConf = do
       case r of
         Left (_,Reconfigure reconf signal) -> do
           let newConf = reconf conf
-          when (conf /= newConf) $
+          when (conf /= newConf) $ do
             log Notice "Reconfiguring DNS server."
+            -- Connections still being served would answer from the old
+            -- config. Close them; clients will reconnect.
+            closeTCPConnections conns
           when (dnsSocket conf /= dnsSocket newConf) $
             closeSocket $ dnsSocket conf
           when (dnsTCPSocket conf /= dnsTCPSocket newConf) $
             closeSocket $ dnsTCPSocket conf
           signal
-          loop limiter restore newConf
+          loop limiter conns restore newConf
         Left (_,Terminate reason) -> do
           log Info "Terminating DNS server."
+          closeTCPConnections conns
           exit reason
-        Right _ -> loop limiter restore conf -- impossible
+        Right _ -> loop limiter conns restore conf -- impossible
 
 -- | Reconfigure the DNS server synchronously with the given function. If the
 -- server exits abnormally before reconfiguring itself, throw its exit signal in
@@ -185,9 +195,8 @@ terminateDNSServer mbWait (DNSServer tid) =
 -- 'maxTCPQueriesPerConnection' queries, or when idle for 'tcpIdleTimeout', or
 -- only 'tcpBusyIdleTimeout' when more than half the connections are in use
 -- (RFC 7766, section 6.2.3).
-runTCPServer :: (forall a. IO a -> IO a) -> DNSConfig -> IO ()
-runTCPServer restore conf = do
-  active <- newIORef (0 :: Int, emptyConnCounts)
+runTCPServer :: TCPConnections -> DNSConfig -> IO ()
+runTCPServer (TCPConnections active threads) conf = do
   let reserve addr = atomicModifyIORef' active $ \(n, perNet) ->
         case reserveConn maxTCPConnectionsPerNetwork addr perNet of
           Just perNet' | n < maxTCPConnections -> ((n + 1, perNet'), True)
@@ -214,13 +223,39 @@ runTCPServer restore conf = do
                 serve = serveTCPConnection sock addr idle
                           maxTCPQueriesPerConnection
                           (dnsByteStats conf) (dnsHandler conf)
-            _ <- forkIO (restore (ignoreErrors serve) `E.finally` done)
+            -- The thread registers itself before it can be interrupted, so
+            -- that closeTCPConnections finds it.
+            _ <- E.mask_ (C.forkIOWithUnmask $ \unmask -> do
+                   tid <- C.myThreadId
+                   atomicModifyIORef' threads $ \ts -> (S.insert tid ts, ())
+                   unmask (ignoreErrors serve) `E.finally` do
+                     atomicModifyIORef' threads $ \ts -> (S.delete tid ts, ())
+                     done)
                    `E.onException` done
             return ()
   where
     -- A connection that fails (e.g. the client resets it) concerns no-one
     -- else.
     ignoreErrors io = io `E.catch` \(_ :: E.IOException) -> return ()
+
+-- | The DNS over TCP connections being served: how many, from which client
+-- networks, and the threads serving them.
+data TCPConnections =
+  TCPConnections !(IORef (Int, ConnCounts)) !(IORef (S.Set C.ThreadId))
+
+newTCPConnections :: IO TCPConnections
+newTCPConnections =
+  TCPConnections <$> newIORef (0, emptyConnCounts) <*> newIORef S.empty
+
+-- | Close every connection being served. Each thread uncounts its connection
+-- as it ends.
+closeTCPConnections :: TCPConnections -> IO ()
+closeTCPConnections (TCPConnections _ threads) =
+  mapM_ C.killThread . S.toList =<< readIORef threads
+
+-- | How many connections are being served (for tests).
+tcpConnectionCount :: TCPConnections -> IO Int
+tcpConnectionCount (TCPConnections active _) = fst <$> readIORef active
 
 -- | How many DNS over TCP connections we serve at the same time.
 maxTCPConnections :: Int
