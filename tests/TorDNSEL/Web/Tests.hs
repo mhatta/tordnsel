@@ -16,7 +16,7 @@ import qualified Control.Exception as E
 import qualified Data.ByteString.Char8 as B
 import Data.IORef (readIORef)
 import qualified Data.Map as M
-import Data.Time.Clock.POSIX (getPOSIXTime)
+import Data.Time.Clock.POSIX (getPOSIXTime, posixSecondsToUTCTime)
 import Network.Socket
   ( socket, Family(AF_INET), SocketType(Stream), SockAddr(..), bind, listen
   , connect, getSocketName, close )
@@ -27,7 +27,10 @@ import Test.HUnit (Test(..), (@=?), (@?), (@?=))
 
 import TorDNSEL.AddressPattern
 import TorDNSEL.ConnLimit
+import TorDNSEL.Directory.Internals
+  (RouterID(..), Rule(..), RuleType(..), PortPolicy(..), mkDescriptor, withIPv6)
 import TorDNSEL.ExitList
+import TorDNSEL.NetworkState.Internals (newDescriptor)
 import TorDNSEL.Fixtures
 import TorDNSEL.Util
 import TorDNSEL.Statistics.Internals (Stats(..), renderMetrics)
@@ -294,6 +297,63 @@ endpoints = do
   \LastStatus 2027-01-15 08:00:00\n\
   \ExitAddress 10.0.0.99 2027-01-15 07:50:00\n" @=?
     body (get' "/exit-addresses" client)
+
+  -- IPv6: a relay advertising 2001:db8::14 and accepting IPv6 port 443
+  let ridD = RtrId (B.replicate 20 'd')
+      exit6 = withIPv6 [(0x20010db8, 0, 0, 0x14)]
+                (PortPolicy Accept [(Port 443, Port 443)])
+                (mkDescriptor (ip "10.0.0.14") (now - 3600) ridD
+                              [Rule Reject 0 0 0 65535])
+      ns6 = newDescriptor (posixSecondsToUTCTime now) networkState exit6
+      get6 path c = handleRequest conf now ns6 c local
+        (maybe (error "bad request") id $ parseRequest $
+           B.concat ["GET ", path, " HTTP/1.1"])
+      client6 = SockAddrInet6 40000 0 (0x20010db8, 0, 0, 0x99) 0
+  (200, "{\"query\":\"exit\",\"ip\":\"2001:db8::14\",\"listed\":true,\
+        \\"fingerprints\":[\"6464646464646464646464646464646464646464\"],\
+        \\"relays\":[{\"fingerprint\":\
+        \\"6464646464646464646464646464646464646464\",\
+        \\"source\":\"descriptor\"}]}\n")
+    @=? (\r -> (status r, body r)) (get6 "/api/v1/exit?ip=2001:db8::14" client)
+  "\"listed\":true" `B.isInfixOf`
+    body (get6 "/api/v1/ip-port?ip=2001:db8::14&port=443&dest=2001:db8::1" client)
+    @? "IPv6 ip-port, accepted port"
+  "\"listed\":false" `B.isInfixOf`
+    body (get6 "/api/v1/ip-port?ip=2001:db8::14&port=80&dest=2001:db8::1" client)
+    @? "IPv6 ip-port, other port"
+  "\"listed\":false" `B.isInfixOf`
+    body (get6 "/api/v1/ip-port?ip=2001:db8::14&port=443&dest=1.2.3.4" client)
+    @? "an IPv6 exit address can't reach an IPv4 destination"
+  "\"listed\":true" `B.isInfixOf`
+    body (get6 "/api/v1/me?ip=2001:db8::14&port=443" client6)
+    @? "IPv6 me query from an IPv6 client"
+  "\"listed\":false" `B.isInfixOf`
+    body (get6 "/api/v1/me?ip=2001:db8::14&port=443" client)
+    @? "IPv6 me query from an IPv4 client"
+  -- /api/ip from an IPv6 exit: only the port it reached us at matters
+  let local6 = SockAddrInet6 443 0 (0x20010db8, 0, 0, 0x80) 0
+      apiIp l c = handleRequest conf now ns6 c l
+        (maybe (error "bad request") id $
+           parseRequest "GET /api/ip HTTP/1.1")
+      exitClient = SockAddrInet6 1234 0 (0x20010db8, 0, 0, 0x14) 0
+  "{\"IsTor\":true,\"IP\":\"2001:db8::14\"}\n" @=? body (apiIp local6 exitClient)
+  "{\"IsTor\":false,\"IP\":\"2001:db8::14\"}\n" @=?
+    body (get6 "/api/ip" exitClient)
+  "{\"IsTor\":false,\"IP\":\"2001:db8::99\"}\n" @=? body (get6 "/api/ip" client6)
+  -- the bulk list stays IPv4 unless asked
+  "10.0.0.11\n10.0.0.13\n10.0.0.99\n" @=? body (get6 "/torbulkexitlist" client)
+  "2001:db8::14\n" @=? body (get6 "/torbulkexitlist?family=6" client)
+  "10.0.0.11\n10.0.0.13\n10.0.0.99\n2001:db8::14\n" @=?
+    body (get6 "/torbulkexitlist?family=any" client)
+  "2001:db8::14\n" @=?
+    body (get6 "/torbulkexitlist?ip=2001:db8::1&port=443" client)
+  "" @=? body (get6 "/torbulkexitlist?ip=2001:db8::1&port=80" client)
+  400 @=? status (get6 "/torbulkexitlist?family=5" client)
+  -- an IPv4-mapped address is the IPv4 address
+  "\"ip\":\"10.0.0.11\"" `B.isInfixOf`
+    body (get6 "/api/v1/exit?ip=::ffff:10.0.0.11" client)
+    @? "IPv4-mapped address"
+  400 @=? status (get6 "/api/v1/exit?ip=2001:db8::zz" client)
 
   -- misc
   404 @=? status (get' "/nope" client)

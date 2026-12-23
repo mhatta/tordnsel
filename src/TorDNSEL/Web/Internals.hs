@@ -559,81 +559,135 @@ handleRequest conf now ns peerAddr localAddr req
 
     route "/" = textResponse 200 cacheLong helpText
     route "/api/v1/ip-port" = either badRequest id $ do
-      qAddr <- addrParam "ip"
-      dAddr <- addrParam "dest"
+      qAddr <- anyAddrParam "ip"
+      dAddr <- anyAddrParam "dest"
       port <- portParam "port"
+      -- From an IPv6 exit address, only IPv6 destinations can be reached,
+      -- and IPv6 exit policies are summarised by port.
+      let isListed = case (qAddr, dAddr) of
+            (Host4 q, Host4 d) -> listed q (DestAddrPort d port)
+            (Host6 q, Host6 _) -> listed6 q (DestPort6 port)
+            _                  -> False
       return . jsonResponse cacheLong $ JObject
         [ (B.pack "query", JString $ B.pack "ip-port")
-        , (B.pack "ip", showAddr qAddr)
-        , (B.pack "dest", showAddr dAddr)
+        , (B.pack "ip", showAnyAddr qAddr)
+        , (B.pack "dest", showAnyAddr dAddr)
         , (B.pack "port", JNumber $ toInteger port)
-        , (B.pack "listed", JBool $ listed qAddr (DestAddrPort dAddr port)) ]
+        , (B.pack "listed", JBool isListed) ]
     route "/api/v1/list" = either badRequest id $ do
-      qAddr <- addrParam "ip"
+      qAddr <- anyAddrParam "ip"
       name <- B.map toLower `fmap` textParam "list"
       case M.lookup name lists of
         Nothing -> Left (404, B.pack "Not Found", B.pack "no such list")
         Just pats -> return . jsonResponse cacheLong $ JObject
           [ (B.pack "query", JString $ B.pack "list")
-          , (B.pack "ip", showAddr qAddr)
+          , (B.pack "ip", showAnyAddr qAddr)
           , (B.pack "list", JString name)
-          , (B.pack "listed", JBool $ listed qAddr (listDestination name pats)) ]
+          -- lists hold IPv4 destinations, which an IPv6 exit can't reach
+          , (B.pack "listed", JBool $ case qAddr of
+               Host4 q -> listed q (listDestination name pats)
+               Host6 _ -> False) ]
     route "/api/v1/lists" = jsonResponse cacheLong $ JObject
       [ (name, JArray [JString . B.pack $ showAddrPortPattern p | p <- pats])
       | (name,pats) <- M.toAscList lists ]
     route "/api/v1/me" = either badRequest id $ do
-      qAddr <- addrParam "ip"
+      qAddr <- anyAddrParam "ip"
       port <- portParam "port"
-      let isListed = maybe False (\a -> listed qAddr (DestAddrPort a port))
-                           (ipv4Of clientAddr)
+      let client = hostAddressOf clientAddr
+          isListed = case (qAddr, client) of
+            (Host4 q, Just (Host4 c)) -> listed q (DestAddrPort c port)
+            (Host6 q, Just (Host6 _)) -> listed6 q (DestPort6 port)
+            _                         -> False
       return . jsonResponse noCache $ JObject
         [ (B.pack "query", JString $ B.pack "me")
-        , (B.pack "ip", showAddr qAddr)
-        , (B.pack "dest", maybe JNull showAddr (ipv4Of clientAddr))
+        , (B.pack "ip", showAnyAddr qAddr)
+        , (B.pack "dest", maybe JNull showAnyAddr client)
         , (B.pack "port", JNumber $ toInteger port)
         , (B.pack "listed", JBool isListed) ]
     route "/api/v1/exit" = either badRequest id $ do
-      qAddr <- addrParam "ip"
-      let exits = [ d | d <- listedRoutersExitingFrom now ns qAddr
-                      , descriptorAcceptsDestination anyDestination d ]
-          fingerprint = JString . B.map toUpper . encodeBase16RouterID .
+      qAddr <- anyAddrParam "ip"
+      let fingerprint = JString . B.map toUpper . encodeBase16RouterID .
                           descRouterID
           -- Where the address comes from: the relay's descriptor, or only
           -- an exit test through it (which an exit can answer from an
-          -- address not its own: see the man page).
-          source d | descListenAddr d == qAddr = B.pack "descriptor"
-                   | otherwise                 = B.pack "exit-test"
+          -- address not its own: see the man page). IPv6 addresses only
+          -- come from descriptors.
+          (exits, source, isTest) = case qAddr of
+            Host4 a ->
+              ( [ d | d <- listedRoutersExitingFrom now ns a
+                    , descriptorAcceptsDestination anyDestination d ]
+              , \d -> if descListenAddr d == a then B.pack "descriptor"
+                                               else B.pack "exit-test"
+              , a == testAddress4 )
+            Host6 a ->
+              ( [ d | d <- listedRoutersExitingFrom6 now ns a
+                    , descriptorAcceptsDestination6 DestAny6 d ]
+              , const (B.pack "descriptor")
+              , a == testAddress6' )
       return . jsonResponse cacheLong $ JObject
         [ (B.pack "query", JString $ B.pack "exit")
-        , (B.pack "ip", showAddr qAddr)
-        , (B.pack "listed", JBool $ qAddr == 0x7f000002 || not (null exits))
+        , (B.pack "ip", showAnyAddr qAddr)
+        , (B.pack "listed", JBool $ isTest || not (null exits))
         , (B.pack "fingerprints", JArray (map fingerprint exits))
         , (B.pack "relays", JArray
              [ JObject [ (B.pack "fingerprint", fingerprint d)
                        , (B.pack "source", JString (source d)) ]
              | d <- exits ]) ]
     route "/api/ip" =
-      let isTor = case (ipv4Of clientAddr, publicAddr) of
-            (Just c, Just (a,p)) -> listed' c (DestAddrPort a p)
-            _                    -> False
+      let isTor = case hostAddressOf clientAddr of
+            Just (Host4 c) | Just (a,p) <- publicAddr ->
+              listed' c (DestAddrPort a p)
+            -- an IPv6 client reached us at an IPv6 address; only the port
+            -- matters
+            Just (Host6 c) | Just p <- publicPort -> listed6' c (DestPort6 p)
+            _ -> False
       in jsonResponse noCache $ JObject
            [ (B.pack "IsTor", JBool isTor)
            , (B.pack "IP", JString . B.pack $ showSockAddrHost clientAddr) ]
     route "/torbulkexitlist" = either badRequest id $ do
-      dest <- case lookup (B.pack "ip") params of
-        Nothing -> return anyDestination
+      family <- case lookup (B.pack "family") params of
+        Nothing -> return Nothing
+        Just f | f `elem` map B.pack ["4", "6", "any"] -> return (Just f)
+        Just _ -> Left (400, B.pack "Bad Request",
+                        B.pack "parameter \"family\" must be 4, 6 or any")
+      port <- case lookup (B.pack "port") params of
+        Nothing -> return 80
+        Just _  -> portParam "port"
+      addrs <- case lookup (B.pack "ip") params of
+        -- Without "ip", IPv4 addresses only unless asked otherwise, as
+        -- check.torproject.org's list, which clients parse.
+        Nothing -> return $ case family of
+          Just f | f == B.pack "6"   -> all6
+                 | f == B.pack "any" -> all4 ++ all6
+          _ -> all4
         Just _ -> do
-          dAddr <- addrParam "ip"
-          port <- case lookup (B.pack "port") params of
-            Nothing -> return 80
-            Just _  -> portParam "port"
-          return $ DestAddrPort dAddr port
-      return . textResponse 200 cacheLong . B.unlines .
-        map (B.pack . inet_htoa) $ exitAddressesTo now ns dest
+          dAddr <- anyAddrParam "ip"
+          return $ case dAddr of
+            Host4 d -> map (B.pack . inet_htoa) $
+                         exitAddressesTo now ns (DestAddrPort d port)
+            Host6 _ -> map (B.pack . inet_htoa6) $
+                         exitAddressesTo6 now ns (DestPort6 port)
+      return . textResponse 200 cacheLong $ B.unlines addrs
     route "/exit-addresses" =
       textResponse 200 cacheLong . B.concat . map renderExitAddress .
         mapMaybe mkExitAddress . M.toList $ nsRouters ns
     route _ = errorResponse 404 "Not Found" "no such resource"
+
+    all4 = map (B.pack . inet_htoa) $ exitAddressesTo now ns anyDestination
+    all6 = map (B.pack . inet_htoa6) $ exitAddressesTo6 now ns DestAny6
+
+    listed6 a dest = a == testAddress6' || listed6' a dest
+    listed6' a = isExitTo6 now ns a
+    testAddress4 = 0x7f000002
+    testAddress6' = (0, 0, 0xffff, 0x7f000002)
+
+    -- The port clients reach us at, for /api/ip from IPv6 clients.
+    publicPort = case webPublicAddress conf of
+      Just (_, p) -> Just p
+      Nothing -> case localAddr of
+        SockAddrInet6 p _ _ _ -> Just (fromIntegral p)
+        SockAddrInet p _      -> Just (fromIntegral p)
+        _                     -> Nothing
 
     listed a dest = a == 0x7f000002 || listed' a dest
     listed' a = isExitTo now ns a
@@ -648,12 +702,18 @@ handleRequest conf now ns peerAddr localAddr req
       Just v | not (B.null v) -> Right v
       _ -> Left (400, B.pack "Bad Request",
                  B.pack $ "missing parameter \"" ++ k ++ "\"")
-    addrParam k = do
+    anyAddrParam k = do
       v <- textParam k
-      either (const $ Left (400, B.pack "Bad Request",
-                            B.pack $ "parameter \"" ++ k ++ "\" must be an \
-                                     \IPv4 address"))
-             Right (inet_atoh v)
+      let bad = Left (400, B.pack "Bad Request",
+                      B.pack $ "parameter \"" ++ k ++ "\" must be an \
+                               \IPv4 or IPv6 address")
+      if B.elem ':' v
+        then case inet_atoh6 v of
+          -- an IPv4-mapped address is the IPv4 address
+          Right (0, 0, 0xffff, a) -> Right (Host4 a)
+          Right a                 -> Right (Host6 a)
+          Left _                  -> bad
+        else either (const bad) (Right . Host4) (inet_atoh v)
     portParam k = do
       v <- textParam k
       unless (B.all isDigit v && B.length v <= 5) $ portError k
@@ -664,7 +724,8 @@ handleRequest conf now ns peerAddr localAddr req
     badRequest (code,reason,msg) = errorResponse code (B.unpack reason)
                                                  (B.unpack msg)
 
-    showAddr = JString . B.pack . inet_htoa
+    showAnyAddr (Host4 a) = JString . B.pack $ inet_htoa a
+    showAnyAddr (Host6 a) = JString . B.pack $ inet_htoa6 a
 
     cacheLong = B.pack "public, max-age=1800"
     noCache   = B.pack "no-store"
@@ -687,8 +748,12 @@ handleRequest conf now ns peerAddr localAddr req
       , "      Is IP a Tor exit, and which relays exit from it?"
       , "  GET /api/ip"
       , "      Are you connecting from a Tor exit?"
-      , "  GET /torbulkexitlist[?ip=IP[&port=PORT]]"
-      , "      All Tor exit addresses (permitting connections to IP:PORT)."
+      , "  GET /torbulkexitlist[?ip=IP[&port=PORT]][&family=4|6|any]"
+      , "      All Tor exit addresses (permitting connections to IP:PORT);"
+      , "      IPv4 ones only, unless family says otherwise."
+      , ""
+      , "IP may be an IPv4 or an IPv6 address. An IPv6 exit address can only"
+      , "reach IPv6 destinations, and only the port matters for those."
       , "  GET /exit-addresses"
       , "      Results of active exit tests." ]
 

@@ -110,12 +110,23 @@ showed it, which an exit can answer from an address not its own).
 Whether the HTTP client connects from a Tor exit able to reach this server, in
 the format of check.torproject.org's /api/ip.
 .TP
-\fB/torbulkexitlist\fR[\fB?ip=\fR\fIIP\fR[\fB&port=\fR\fIPORT\fR]]\fP
+\fB/torbulkexitlist\fR[\fB?ip=\fR\fIIP\fR[\fB&port=\fR\fIPORT\fR]][\fB&family=4\fR|\fB6\fR|\fBany\fR]\fP
 All addresses of Tor exits permitting connections to \fIIP\fR:\fIPORT\fR (port 80
-by default), or of all exits, one per line.
+by default), or of all exits, one per line. Without \fIIP\fR, only IPv4
+addresses are given, as by check.torproject.org, unless \fBfamily\fR asks for
+IPv6 ones (\fB6\fR) or both (\fBany\fR). With an IPv6 \fIIP\fR, the
+addresses are those of IPv6 exits accepting \fIPORT\fR.
 .TP
 \fB/exit-addresses\fP
 The results of active exit tests.
+.PP
+\fIIP\fR, \fIIP1\fR and \fIIP2\fR may be IPv4 or IPv6 addresses. As for DNS
+queries, an IPv6 exit address can only reach IPv6 destinations, and only the
+port of those matters: "ip-port" with addresses of different families and
+"list" with an IPv6 address are never listed, and "me" with an IPv6 address
+is listed only for an IPv6 client. /api/ip answers IPv6 clients by whether an
+exit at their address accepts IPv6 connections to the port this server is
+reached at (that of \fBHTTPPublicAddress\fR, if set).
 .PP
 Up to 128 requests are served at a time, at most 8 from one client network
 (a /24 for IPv4, a /56 for IPv6), 16 from an IPv6 /48 and 32 from an IPv4 /16
@@ -466,8 +477,9 @@ because \fBtor\fR builds a separate circuit to every exit tested. Also, if a
 particular exit is down, \fBtor\fR will keep building and failing new circuits
 until a timeout occurs.
 .PP
-Only IPv4 is covered: exits' IPv6 addresses aren't listed, and a "me" query
-or /api/ip request from an IPv6 host is never listed.
+Exits are listed at IPv6 addresses only as their descriptors advertise them
+(or-address): exit tests are made over IPv4 only, so an exit whose IPv6
+traffic leaves from another address isn't found at it.
 
 .SH AUTHORS
 tup <tup.tuple@googlemail.com>. Maintained by Masayuki Hatta
