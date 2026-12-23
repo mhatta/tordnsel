@@ -142,8 +142,8 @@ startDNSServer initConf = do
       -- restarted whenever we're reconfigured.
       tcp <- forkIO . restore $ runTCPServer restore conf
       r <- E.tryJust fromExitSignal . restore $
-             runServer (dnsSocket conf) (dnsByteStats conf)
-                       (dnsUDPHandler limiter conf)
+             runServerWith (dnsSocket conf) (dnsByteStats conf)
+                           (dnsUDPAdmit limiter conf)
       killThread tcp
       case r of
         Left (_,Reconfigure reconf signal) -> do
@@ -243,21 +243,26 @@ tcpIdleTimeout = 10 * 1000000
 tcpBusyIdleTimeout :: Int
 tcpBusyIdleTimeout = 2 * 1000000
 
--- | 'dnsHandler' with the per-client rate limit applied, for UDP.
-dnsUDPHandler
-  :: IORef RateLimiter -> DNSConfig -> SockAddr -> Message -> IO (Maybe Message)
-dnsUDPHandler limiter conf src msg
-  | dnsRateLimit conf <= 0 || msgQR msg || isLoopback src =
-      dnsHandler conf src msg
+-- | How to answer a UDP datagram from the given source, with the per-client
+-- rate limit applied: with 'dnsHandler', with a truncated response, or not at
+-- all ('Nothing'). This is decided when the datagram arrives, before it's
+-- queued (see 'runServerWith'), so that a flood from one client doesn't take
+-- the queue's places from others.
+dnsUDPAdmit
+  :: IORef RateLimiter -> DNSConfig -> SockAddr
+  -> IO (Maybe (Message -> IO (Maybe Message)))
+dnsUDPAdmit limiter conf src
+  | dnsRateLimit conf <= 0 || isLoopback src =
+      return . Just $ dnsHandler conf src
   | otherwise = do
       now <- getPOSIXTime
       decision <- atomicModifyIORef' limiter $ \rl ->
         let (d, rl') = rateLimit (dnsRateLimit conf) now src rl in (rl', d)
       case decision of
-        Allow -> dnsHandler conf src msg
+        Allow -> return . Just $ dnsHandler conf src
         -- A truncated response makes a real client retry over TCP, which
         -- can't be spoofed; it's no bigger than the query.
-        Slip  -> do
+        Slip  -> return . Just $ \msg -> do
           dnsRespStats conf Limited
           return . Just . truncateMessage $
             msg { msgQR = True, msgAA = False, msgRA = False

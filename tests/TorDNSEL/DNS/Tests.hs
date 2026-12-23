@@ -14,6 +14,7 @@
 -- #hide
 module TorDNSEL.DNS.Tests (tests) where
 
+import Data.Maybe (isJust)
 import Control.Concurrent (forkIO, killThread, threadDelay)
 import qualified Control.Exception as E
 import Control.Monad (replicateM, forM_)
@@ -31,7 +32,7 @@ import Data.Binary.Get (runGet, skip)
 
 import TorDNSEL.DNS.Internals
 
-tests = TestList $ TestCase udpWorkersTest : map TestCase (
+tests = TestList $ TestCase udpWorkersTest : TestCase udpAdmitTest : map TestCase (
   [ Just q @=? decodeMessage query
   , Just r @=? decodeMessage aResponse
   , Just r' @=? decodeMessage soaResponse
@@ -181,8 +182,31 @@ anyClassQuery :: Packet
 anyClassQuery = Packet $ B.init (unPacket query) `B.snoc` 255
 
 
--- | Queries over UDP are answered by several workers, so that a slow query,
--- or one whose handler fails, doesn't hold up the others.
+-- | Datagrams the server won't admit (e.g. over the rate limit) aren't
+-- answered, and don't hold up others.
+udpAdmitTest :: IO ()
+udpAdmitTest = do
+  let lo = SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1))
+      mk = do s <- socket AF_INET Datagram 0; bind s lo; return s
+  server <- mk
+  good <- mk
+  bad <- mk
+  addr <- getSocketName server
+  badAddr <- getSocketName bad
+  let admit src | src == badAddr = return Nothing
+                | otherwise = return . Just $ \msg ->
+                    return $ Just msg { msgQR = True }
+      ask s = NSB.sendTo s (unPacket (encodeMessage q)) addr
+  t <- forkIO $ runServerWith server (\_ _ -> return ()) admit
+  forM_ [1 .. 50 :: Int] $ \_ -> ask bad
+  _ <- ask good
+  goodReply <- timeout 1000000 (NSB.recvFrom good 4096)
+  badReply <- timeout 300000 (NSB.recvFrom bad 4096)
+  killThread t
+  mapM_ close [server, good, bad]
+  (True, False) @=? (isJust goodReply, isJust badReply)
+
+-- | A slow query, or one whose handler fails, doesn't hold up the others.
 udpWorkersTest :: IO ()
 udpWorkersTest = E.bracket open closeBoth $ \(server, client) -> do
   addr <- getSocketName server

@@ -19,6 +19,7 @@
 module TorDNSEL.DNS (
     -- * I\/O
     runServer
+  , runServerWith
   , recvMessageFrom
   , sendMessageTo
   , serveTCPConnection

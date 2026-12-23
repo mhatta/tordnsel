@@ -22,6 +22,7 @@
 module TorDNSEL.DNS.Internals (
   -- * I\/O
     runServer
+  , runServerWith
   , recvMessageFrom
   , udpWorkers
   , udpQueueLength
@@ -130,47 +131,67 @@ import TorDNSEL.Util
 -- handler and send back responses returned by the handler. Responses that
 -- don't fit in what the query allows ('udpPayloadLimit') are truncated, which
 -- tells the client to ask again over TCP.
---
--- One thread receives datagrams and queues them; 'udpWorkers' threads take
--- them from the queue, decode them, and answer them. A slow query holds up
--- one worker, not every query behind it. When the queue is full (more than
--- 'udpQueueLength' datagrams waiting), datagrams are dropped, as the kernel
--- would drop them were we slower still; they're counted as received, with
--- nothing sent. The workers are killed when this returns or is interrupted.
 runServer
   :: Socket -> (Int -> Int -> IO ()) -> (SockAddr -> Message -> IO (Maybe Message))
   -> IO ()
-runServer sock stats handler = do
+runServer sock stats handler =
+  runServerWith sock stats (\addr -> return . Just $ handler addr)
+
+-- | 'runServer', deciding as each datagram arrives, from its source alone,
+-- whether to answer it at all, and with which handler.
+--
+-- One thread receives datagrams and queues them; 'udpWorkers' threads take
+-- them from the queue, decode them, and answer them. A slow query holds up
+-- one worker, not every query behind it. The receiving thread asks @admit@
+-- about each datagram first, so that ones we'd drop anyway (e.g. from a
+-- client over its rate limit) never take a place in the queue, where they'd
+-- crowd out other clients' queries. When the queue is full (more than
+-- 'udpQueueLength' datagrams waiting), datagrams are dropped, as the kernel
+-- would drop them were we slower still. Dropped datagrams are counted as
+-- received, with nothing sent. The workers are killed when this returns or
+-- is interrupted.
+runServerWith
+  :: Socket -> (Int -> Int -> IO ())
+  -> (SockAddr -> IO (Maybe (Message -> IO (Maybe Message))))
+  -> IO ()
+runServerWith sock stats admit = do
   queue <- newTBQueueIO (fromIntegral udpQueueLength)
   E.bracket (replicateM udpWorkers . forkIO $ worker queue)
             (mapM_ killThread) $ \_ -> forever $ do
     (pkt,addr) <- NSB.recvFrom sock 4096
-    queued <- atomically $ do
-      full <- isFullTBQueue queue
-      unless full $ writeTBQueue queue (pkt,addr)
-      return (not full)
+    -- Ignore datagrams from privileged ports: legitimate resolvers never
+    -- use them, and answering them would let us be used in reflection
+    -- attacks against services such as chargen or echo.
+    handler <- case sourcePort addr of
+      Just port | port >= 1024 -> admit addr `E.catch` \e ->
+        case E.fromException e of
+          Just (E.SomeAsyncException _) -> E.throwIO e
+          Nothing                       -> return Nothing
+      _ -> return Nothing
+    queued <- case handler of
+      Nothing -> return False
+      Just h -> atomically $ do
+        full <- isFullTBQueue queue
+        unless full $ writeTBQueue queue (pkt,addr,h)
+        return (not full)
     unless queued $ stats (B.length pkt) 0
   where
     worker queue = forever $ do
-      (pkt,addr) <- atomically $ readTBQueue queue
-      outBytes <- answer (decodeQuery $ Packet pkt) addr
+      (pkt,addr,h) <- atomically $ readTBQueue queue
+      outBytes <- answer h (decodeQuery $ Packet pkt) addr
       stats (B.length pkt) outBytes
     -- A failure answering one query mustn't take its worker with it (and
     -- leave the queue with fewer workers): count it as nothing sent.
-    answer msg addr = handleQuery msg addr `E.catch` \e ->
+    answer h msg addr = handleQuery h msg addr `E.catch` \e ->
       case E.fromException e of
         Just (E.SomeAsyncException _) -> E.throwIO e
         Nothing                       -> return 0
-    -- Ignore datagrams from privileged ports: legitimate resolvers never use
-    -- them, and answering them would let us be used in reflection attacks
-    -- against services such as chargen or echo.
-    handleQuery (Just query) sockAddr
-      | Just port <- sourcePort sockAddr, port >= 1024 = do
-          response <- handler sockAddr query
-          case response of
-            Just r  -> sendMessageTo sock (udpPayloadLimit query) r sockAddr
-            Nothing -> return 0
-    handleQuery _ _ = return 0
+    handleQuery h (Just query) sockAddr = do
+      response <- h query
+      case response of
+        Just r  -> sendMessageTo sock (udpPayloadLimit query) r sockAddr
+        Nothing -> return 0
+    handleQuery _ _ _ = return 0
     sourcePort (SockAddrInet port _)      = Just (fromIntegral port :: Int)
     sourcePort (SockAddrInet6 port _ _ _) = Just (fromIntegral port)
     sourcePort _                          = Nothing
