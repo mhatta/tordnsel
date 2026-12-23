@@ -52,14 +52,14 @@ import Data.Bits ((.|.), (.&.), shiftL)
 import Data.IORef (IORef, newIORef, readIORef, atomicModifyIORef')
 import qualified Data.ByteString.Char8 as B
 import Data.ByteString (ByteString)
-import Data.Char (toLower, toUpper, isDigit)
+import Data.Char (toLower, toUpper, isDigit, isHexDigit, digitToInt)
 import qualified Data.List as L
 import qualified Data.Map as M
 import qualified Data.Set as S
 import Data.Maybe (isJust, isNothing)
 import Data.Time.Clock.POSIX (POSIXTime, getPOSIXTime)
 import Data.Word (Word32)
-import Network.Socket (Socket, HostAddress, SockAddr(..), accept)
+import Network.Socket (Socket, HostAddress, HostAddress6, SockAddr(..), accept)
 import Control.Concurrent (threadDelay)
 import qualified Control.Concurrent as C
 
@@ -403,10 +403,20 @@ dnsResponse c src msg now ns = withEDNS $ case () of
     requester q
       | useSubnet q = subnet >>= clientSubnetIPv4
       | otherwise   = requesterIPv4 src
+    -- ... and whether it's an IPv6 host. (IPv6 exit policies are summaries
+    -- by port, so its address doesn't matter.)
+    requesterIs6 q
+      | useSubnet q = isJust (subnet >>= clientSubnetIPv6)
+      | otherwise   = isJust (requesterIPv6 src)
 
-    isListed q = queryAddr q == testAddress ||
-                 maybe False (isExitTo now ns (queryAddr q))
-                       (queryDestination (dnsLists c) (requester q) q)
+    isListed q = case q of
+      IPExit6 a     -> a == testAddress6 || isExitTo6 now ns a DestAny6
+      IPPort6 a _ p -> a == testAddress6 || isExitTo6 now ns a (DestPort6 p)
+      IPMe6 a p     -> a == testAddress6 ||
+                       requesterIs6 q && isExitTo6 now ns a (DestPort6 p)
+      _ -> queryAddr q == testAddress ||
+           maybe False (isExitTo now ns (queryAddr q))
+                 (queryDestination (dnsLists c) (requester q) q)
 
     positive q
       | qt `elem` [TA, TTXT, TAny] =
@@ -425,6 +435,10 @@ dnsResponse c src msg now ns = withEDNS $ case () of
     -- fingerprints of the exits (upper case hex).
     txtFor q@(IPExit a)
       | fps@(_:_) <- exitFingerprints now ns a anyDestination
+      = map (B.map toUpper . encodeBase16RouterID) fps
+      | otherwise = [explainListing q]
+    txtFor q@(IPExit6 a)
+      | fps@(_:_) <- exitFingerprints6 now ns a DestAny6
       = map (B.map toUpper . encodeBase16RouterID) fps
       | otherwise = [explainListing q]
     txtFor q = [explainListing q]
@@ -504,6 +518,27 @@ data ExitListQuery
   -- Tor Project's exit list service.
   | IPExit
   { queryAddr :: !HostAddress
+  }
+  -- | The IPv6 forms, with addresses in RFC 5782's nibble format (32 labels
+  -- of one hex digit each, least significant first, as in @ip6.arpa@). An
+  -- exit at an IPv6 address can only reach IPv6 destinations, and its exit
+  -- policy is summarised by port, so these ask about ports alone; there is
+  -- no IPv6 list query.
+  --
+  -- @{IP1}.{port}.{IP2}.ip-port.{zone}@, both addresses IPv6.
+  | IPPort6
+  { queryAddr6 :: !HostAddress6,
+    destAddr6  :: !HostAddress6,
+    destPort   :: !Port
+  }
+  -- | @{IP}.{port}.me.{zone}@ with an IPv6 address, asked by an IPv6 host.
+  | IPMe6
+  { queryAddr6 :: !HostAddress6,
+    destPort   :: !Port
+  }
+  -- | @{IP}.{zone}@ with an IPv6 address.
+  | IPExit6
+  { queryAddr6 :: !HostAddress6
   } deriving Eq
 
 instance Show ExitListQuery where
@@ -516,6 +551,13 @@ instance Show ExitListQuery where
     cat "query ip: " (inet_htoa qAddr) " dest: requester port: " dPort
   showsPrec _ (IPExit qAddr) =
     cat "query ip: " (inet_htoa qAddr) " dest: anywhere"
+  showsPrec _ (IPPort6 qAddr dAddr dPort) =
+    cat "query ip: " (inet_htoa6 qAddr) " dest ip: " (inet_htoa6 dAddr)
+        " dest port: " dPort
+  showsPrec _ (IPMe6 qAddr dPort) =
+    cat "query ip: " (inet_htoa6 qAddr) " dest: requester port: " dPort
+  showsPrec _ (IPExit6 qAddr) =
+    cat "query ip: " (inet_htoa6 qAddr) " dest: anywhere"
 
 -- | The result of parsing the part of a query name below our zone.
 data ParsedQuery
@@ -526,13 +568,19 @@ data ParsedQuery
 
 -- | Is this a query whose answer depends on who is asking?
 isMeQuery :: ExitListQuery -> Bool
-isMeQuery IPMe{} = True
-isMeQuery _      = False
+isMeQuery IPMe{}  = True
+isMeQuery IPMe6{} = True
+isMeQuery _       = False
 
 -- | The address used to test DNSBL configurations (RFC 5782, section 5).
 -- It is always listed.
 testAddress :: HostAddress
 testAddress = 0x7f000002
+
+-- | The IPv6 address used to test DNSBL configurations, @::ffff:7f00:2@
+-- (RFC 5782, section 5). It is always listed.
+testAddress6 :: HostAddress6
+testAddress6 = (0, 0, 0xffff, 0x7f000002)
 
 -- | The destination a query asks about, given the configured lists and the
 -- IPv4 address of the host a \"me\" query is about. 'Nothing' means no Tor
@@ -545,12 +593,20 @@ queryDestination lists _ (IPList _ name)  =
   listDestination name `fmap` M.lookup name lists
 queryDestination _ _ (IPExit _)           = Just anyDestination
 queryDestination _ me (IPMe _ dPort)      = (`DestAddrPort` dPort) `fmap` me
+queryDestination _ _ _                    = Nothing
 
 -- | The IPv4 address of the host a query came from, if it has one.
 requesterIPv4 :: SockAddr -> Maybe HostAddress
 requesterIPv4 (SockAddrInet _ addr)                     = Just (ntohl addr)
 requesterIPv4 (SockAddrInet6 _ _ (0, 0, 0xffff, addr) _) = Just addr
 requesterIPv4 _                                         = Nothing
+
+-- | The IPv6 address of the host a query came from, if it has one (and it
+-- isn't an IPv4-mapped address).
+requesterIPv6 :: SockAddr -> Maybe HostAddress6
+requesterIPv6 (SockAddrInet6 _ _ (0, 0, 0xffff, _) _) = Nothing
+requesterIPv6 (SockAddrInet6 _ _ addr _)              = Just addr
+requesterIPv6 _                                       = Nothing
 
 -- | A short human-readable explanation of a positive answer, returned in TXT
 -- records (RFC 5782, section 2.1).
@@ -563,6 +619,13 @@ explainListing q = B.pack $ case q of
   IPMe a p     -> inet_htoa a ++ " is a Tor exit node permitting connections \
                                   \to port " ++ show p ++ " of the querying host"
   IPExit a     -> inet_htoa a ++ " is a Tor exit node"
+  IPPort6 a d p -> inet_htoa6 a ++ " is a Tor exit node permitting \
+                                    \connections to [" ++ inet_htoa6 d ++
+                   "]:" ++ show p
+  IPMe6 a p    -> inet_htoa6 a ++ " is a Tor exit node permitting \
+                                   \connections to port " ++ show p ++
+                  " of the querying host"
+  IPExit6 a    -> inet_htoa6 a ++ " is a Tor exit node"
 
 -- | Parse an exit list query from a sequence of labels ordered from top to
 -- bottom representing the query portion of a domain name, e.g.
@@ -572,20 +635,46 @@ parseExitListQuery :: NamedLists -> [Label] -> ParsedQuery
 parseExitListQuery lists labels = case map (B.map toLower . unLabel) labels of
   []           -> PartialQuery
   typ : rest
-    | typ == B.pack "ip-port" -> parseWith [octet, octet, octet, octet, port,
-                                            octet, octet, octet, octet]
-                                           ipPort rest
+    | typ == B.pack "ip-port" ->
+        parseWith (addr4 ++ [port] ++ addr4) ipPort rest `orElse`
+        parseWith (addr6 ++ [port] ++ addr6) ipPort6 rest
     | typ == B.pack "list", not (M.null lists)
-                              -> parseWith [listLabel, octet, octet, octet,
-                                            octet]
-                                           ipList rest
-    | typ == B.pack "me"      -> parseWith [port, octet, octet, octet, octet]
-                                           ipMe rest
-    -- {IP}.{zone}: the labels from the top are the address in the usual order
-    | octet typ               -> parseWith [octet, octet, octet, octet]
-                                           ipExit (typ : rest)
+                              -> parseWith (listLabel : addr4) ipList rest
+    | typ == B.pack "me"      ->
+        parseWith (port : addr4) ipMe rest `orElse`
+        parseWith (port : addr6) ipMe6 rest
+    -- {IP}.{zone}: the labels from the top are the address in the usual
+    -- order (for IPv6, its nibbles from the most significant)
+    | octet typ || nibble typ ->
+        parseWith addr4 ipExit (typ : rest) `orElse`
+        parseWith addr6 ipExit6 (typ : rest)
   _            -> NoSuchName
   where
+    addr4 = replicate 4 octet
+    addr6 = replicate 32 nibble
+
+    -- The first that's a full query, or else a prefix of one.
+    orElse a@(FullQuery _) _ = a
+    orElse _ b@(FullQuery _) = b
+    orElse PartialQuery _    = PartialQuery
+    orElse _ b               = b
+
+    nibble bs = B.length bs == 1 && isHexDigit (B.head bs)
+    toAddress6 xs
+      | length xs == 32, all nibble xs =
+          let n = map (fromIntegral . digitToInt . B.head) xs :: [Word32]
+              w ds = L.foldl' (\acc d -> acc `shiftL` 4 .|. d) 0 ds
+              chunk i = w (take 8 (drop (8 * i) n))
+          in Just (chunk 0, chunk 1, chunk 2, chunk 3)
+      | otherwise = Nothing
+    ipPort6 xs
+      | (d, p : q) <- splitAt 32 xs =
+          IPPort6 `fmap` toAddress6 q `ap'` toAddress6 d `ap'` toPort p
+    ipPort6 _ = Nothing
+    ipMe6 (p : a) = IPMe6 `fmap` toAddress6 a `ap'` toPort p
+    ipMe6 _ = Nothing
+    ipExit6 a = IPExit6 `fmap` toAddress6 a
+
     parseWith fields mk xs
       | length xs > length fields          = NoSuchName
       | not . and $ zipWith ($) fields xs  = NoSuchName

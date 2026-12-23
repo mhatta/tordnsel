@@ -21,9 +21,12 @@ import qualified Control.Exception as E
 import qualified Data.ByteString.Char8 as B
 import qualified Data.Map as M
 import qualified Data.List as L
-import Data.Time.Clock.POSIX (POSIXTime)
+import Data.Bits ((.&.), shiftR)
+import Data.Time.Clock.POSIX (POSIXTime, posixSecondsToUTCTime)
+import Numeric (showHex)
 import Network.Socket
-  ( Socket, socket, Family(AF_INET), SocketType(Datagram, Stream), SockAddr(..)
+  ( Socket, HostAddress6, socket, Family(AF_INET), SocketType(Datagram, Stream)
+  , SockAddr(..)
   , bind, listen, accept, connect, getSocketName, close )
 import qualified Network.Socket.ByteString as NSB
 import System.Timeout (timeout)
@@ -33,7 +36,10 @@ import TorDNSEL.DNS
 import TorDNSEL.DNS.Internals
   (Packet(..), encodeMessage, decodeMessage, tcpFrame, renderEDNSOptions)
 import TorDNSEL.DNS.Server.Internals
+import TorDNSEL.Directory.Internals
+  (RouterID(..), Rule(..), RuleType(..), PortPolicy(..), mkDescriptor, withIPv6)
 import TorDNSEL.ExitList
+import TorDNSEL.NetworkState.Internals (newDescriptor)
 import TorDNSEL.Fixtures
 import TorDNSEL.Util
 
@@ -45,6 +51,7 @@ tests = TestList
       ]
   , TestLabel "query parsing" parsing
   , TestLabel "responses" responses
+  , TestLabel "IPv6 queries" ipv6Queries
   , TestLabel "truncation" truncation
   , TestLabel "rate limiting" rateLimiting
   , TestLabel "TCP" tcp
@@ -78,11 +85,84 @@ parsing = TestList . map TestCase $
   -- {IP}.{zone}, the form of the Tor Project's service
   , FullQuery (IPExit (ip "1.2.3.4")) @=? parse ["1","2","3","4"]
   , PartialQuery @=? parse ["1","2"]
-  , NoSuchName @=? parse ["1","2","3","4","5"]
+  -- five one-digit labels could be the start of an IPv6 address (nibbles)
+  , PartialQuery @=? parse ["1","2","3","4","5"]
+  , NoSuchName @=? parse ["1","2","3","4","55"]
+  , NoSuchName @=? parse (replicate 33 "0")
   , NoSuchName @=? parse ["1","2","300"]
   , NoSuchName @=? parseExitListQuery M.empty (toLabels ["list"])
   ]
   where parse = parseExitListQuery lists . toLabels
+
+-- | The nibble labels of an IPv6 address as they appear in a name, least
+-- significant first.
+nibbles :: HostAddress6 -> [B.ByteString]
+nibbles a = reverse [ B.pack (showHex g "") | w <- addressGroups6 a
+                    , g <- [w `shiftR` 12, (w `shiftR` 8) .&. 0xf,
+                            (w `shiftR` 4) .&. 0xf, w .&. 0xf] ]
+
+-- | IPv6 addresses in queries, in RFC 5782's nibble format.
+ipv6Queries :: Test
+ipv6Queries = TestCase $ do
+  sock <- socket AF_INET Datagram 0
+  let conf = dnsConf sock
+      exitAddr = (0x20010db8, 0, 0, 0x14)
+      other = (0x20010db8, 0, 0, 0x15)
+      ridD = RtrId (B.replicate 20 'd')
+      exit6 = withIPv6 [exitAddr] (PortPolicy Accept [(Port 443, Port 443)])
+                (mkDescriptor (ip "10.0.0.14") (now - 3600) ridD
+                              [Rule Reject 0 0 0 65535])
+      ns6 = newDescriptor (posixSecondsToUTCTime now) networkState exit6
+      ask src qt labels = dnsResponse conf src
+        (query (toName $ labels ++ ["torhosts","example","com"]) qt) now ns6
+      from6 a = SockAddrInet6 40000 0 a 0
+      parse = parseExitListQuery lists . toLabels . reverse
+  -- parsing
+  FullQuery (IPExit6 exitAddr) @=? parse (nibbles exitAddr)
+  FullQuery (IPMe6 exitAddr 443) @=? parse (nibbles exitAddr ++ ["443","me"])
+  FullQuery (IPPort6 exitAddr other 443)
+    @=? parse (nibbles exitAddr ++ ["443"] ++ nibbles other ++ ["ip-port"])
+  PartialQuery @=? parse (drop 20 (nibbles exitAddr))
+  NoSuchName @=? parse ("0" : nibbles exitAddr)
+  NoSuchName @=? parse (nibbles exitAddr ++ ["examplenet","list"])
+  -- IPv4 still wins for four short labels
+  FullQuery (IPExit (ip "1.2.3.4")) @=? parse ["4","3","2","1"]
+  -- {IP}.{zone}: TXT gives the fingerprint
+  let (t1,_) = ask client TA (nibbles exitAddr)
+  typ "t1" Positive t1
+  let (_,r2) = ask client TTXT (nibbles exitAddr)
+  [TXT (rrNameOf r2) ttl ["6464646464646464646464646464646464646464"]]
+    @=? msgAnswers r2
+  let (t3,_) = ask client TA (nibbles other)
+  typ "t3" Negative t3
+  -- ip-port: only the port matters for an IPv6 exit
+  let (t4,_) = ask client TA (nibbles exitAddr ++ ["443"] ++ nibbles other ++
+                              ["ip-port"])
+      (t5,_) = ask client TA (nibbles exitAddr ++ ["80"] ++ nibbles other ++
+                              ["ip-port"])
+  typ "t4" Positive t4 >> typ "t5" Negative t5
+  -- me: asked by an IPv6 host, but not by an IPv4 one
+  let (t6,r6) = ask (from6 other) TA (nibbles exitAddr ++ ["443","me"])
+      (t7,_) = ask client TA (nibbles exitAddr ++ ["443","me"])
+  typ "t6" Positive t6 >> typ "t7" Negative t7
+  [0] @=? map rrTTL (msgAnswers r6)
+  -- the IPv4 address of the same relay doesn't exit (its IPv4 policy
+  -- rejects everything)
+  let (t8,_) = ask client TA ["14","0","0","10"]
+  typ "t8" Negative t8
+  -- the RFC 5782 IPv6 test address ::ffff:7f00:2 is always listed
+  let (t9,_) = ask client TA (nibbles (0, 0, 0xffff, 0x7f000002))
+      (t10,_) = ask client TA (nibbles (0, 0, 0xffff, 0x7f000001))
+  typ "t9" Positive t9 >> typ "t10" Negative t10
+  close sock
+  where
+    typ label a b = (label, show' a) @=? (label, show' b)
+    show' Positive = "Positive" :: String
+    show' Negative = "Negative"
+    show' Other    = "Other"
+    show' Limited  = "Limited"
+    client = SockAddrInet 40000 (htonl $ ip "192.0.2.1")
+    rrNameOf r = qName (msgQuestion r)
 
 responses :: Test
 responses = TestCase $ do

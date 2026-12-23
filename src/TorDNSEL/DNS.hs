@@ -49,6 +49,7 @@ module TorDNSEL.DNS (
   , parseClientSubnet
   , renderClientSubnet
   , clientSubnetIPv4
+  , clientSubnetIPv6
   ) where
 
 import TorDNSEL.DNS.Internals

@@ -87,6 +87,7 @@ module TorDNSEL.DNS.Internals (
   , parseClientSubnet
   , renderClientSubnet
   , clientSubnetIPv4
+  , clientSubnetIPv6
   , ednsUDPSize
   , badVersRCode
   ) where
@@ -109,7 +110,7 @@ import Data.ByteString (ByteString)
 import qualified Data.Map as M
 import Data.Map (Map)
 import Network.Socket
-  (HostAddress, Socket, SockAddr(..), sendBufTo, recvBufFrom)
+  (HostAddress, HostAddress6, Socket, SockAddr(..), sendBufTo, recvBufFrom)
 import qualified Network.Socket.ByteString as NSB
 import Foreign.ForeignPtr (withForeignPtr)
 import Foreign.Ptr (plusPtr)
@@ -1025,6 +1026,17 @@ clientSubnetIPv4 cs
   | csFamily cs == 1 =
       Just . List.foldl' (\a b -> a `shiftL` 8 .|. fromIntegral b) 0 . B.unpack .
         B.take 4 $ csAddress cs `B.append` B.replicate 4 0
+  | otherwise = Nothing
+
+-- | The IPv6 address of an IPv6 client subnet, with the bits beyond the
+-- prefix zero.
+clientSubnetIPv6 :: ClientSubnet -> Maybe HostAddress6
+clientSubnetIPv6 cs
+  | csFamily cs == 2 =
+      let bytes = B.unpack . B.take 16 $ csAddress cs `B.append` B.replicate 16 0
+          word = List.foldl' (\a b -> a `shiftL` 8 .|. fromIntegral b) 0
+          w i = word (take 4 (drop (4 * i) bytes))
+      in Just (w 0, w 1, w 2, w 3)
   | otherwise = Nothing
 
 -- | The extended RCODE BADVERS (16), split into the 4 bits carried in the

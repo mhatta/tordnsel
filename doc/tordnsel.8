@@ -64,6 +64,20 @@ its client's network with the EDNS client subnet option (RFC 7871): then the
 query is about that network's address (see \fBDNSClientSubnet\fR). Answers
 have a TTL of zero so that resolvers don't hand them to other clients.
 .PP
+\fIIP\fR, \fIIP1\fR and \fIIP2\fR may also be IPv6 addresses, written as in
+RFC 5782: 32 labels of one hex digit each, least significant first (as in
+ip6.arpa). In "ip-port" queries both addresses must then be IPv6, and a "me"
+query about an IPv6 address must come from an IPv6 host (or give an IPv6
+client subnet): a connection from an IPv6 exit address can only go to an IPv6
+destination. A relay is listed at an IPv6 address if its descriptor
+advertises it (an \fBor-address\fR line) and its IPv6 exit policy summary
+(\fBipv6-policy\fR) accepts connections to the port asked about, or to some
+port for \fB{IP}.\fR\fIzone\fR. Relays give their IPv6 exit policies by port
+only, so the destination address doesn't matter, and there are no IPv6
+"list" queries. ::ffff:7f00:2 is always listed, for testing. For example,
+"4.1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.exitlist.example.com"
+asks whether 2001:db8::14 is a Tor exit.
+.PP
 Other answers are cached for 30 minutes. EDNS(0) is supported. Queries are
 answered over UDP and TCP (RFC 7766); UDP responses too large for the client
 are truncated (TC bit set) so that it retries over TCP. Up to 128 TCP
