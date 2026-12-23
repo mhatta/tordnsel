@@ -69,7 +69,7 @@ See [ChangeLog](ChangeLog).
 ## Done in 0.6.0
 
 - [x] IPv6 from descriptors: list exits at the IPv6 addresses their
-  descriptors advertise (`or-address`), by their `ipv6-policy` summaries
+  descriptors advertise (the first `or-address`), by their `ipv6-policy` summaries
 - [x] accept nibble-format IPv6 addresses in queries (RFC 5782), over DNS
   and HTTP
 - [x] "me" queries and `/api/ip` from IPv6 hosts
@@ -83,7 +83,13 @@ See [ChangeLog](ChangeLog).
   for IPv6 addresses; IPv6 lines in the stored results;
   `ExitTestIgnoreAddress` for IPv6). Check first that `.exit` mapping works
   for IPv6 destinations and how `SocksPort`'s `IPv6Traffic` defaults
+- [ ] list a relay's IPv6 address only if the consensus has it (an "a" line):
+  a descriptor can advertise any address, and only authorities with IPv6
+  connectivity check it. Tell first how many authorities do, and what a relay
+  without the line means then
 - [ ] a per-client request rate limit for the web interface
+- [ ] reserve enough file descriptors for every web and DNS over TCP
+  connection when the limit is low (128 of each are allowed, 96 reserved)
 - [ ] stop exit tests from listing addresses that aren't the exit's own
   (an exit chooses where a test is answered from, so this needs more than
   seeing an address twice; until then, `ExitTestIgnoreAddress` and the

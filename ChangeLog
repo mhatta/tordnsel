@@ -1,7 +1,8 @@
 0.6.0 - 2026-12-23
   o New (IPv6):
-    - Exits are listed at the IPv6 addresses their descriptors advertise
-      (or-address lines), for the ports their IPv6 exit policy summaries
+    - Exits are listed at the IPv6 address their descriptors advertise
+      (the first or-address line, the only one Tor itself uses, if it's a
+      global unicast address), for the ports their IPv6 exit policy summaries
       (ipv6-policy lines) accept. A relay without an ipv6-policy line
       doesn't exit to IPv6. Exit tests are still made over IPv4 only, so
       an exit whose IPv6 traffic leaves from another address isn't found
@@ -31,6 +32,19 @@
       limit, so that a flood spoofed from many networks doesn't get every
       new legitimate client half dropped.
 
+    - DNS: when receiving on any one of several listening sockets fails,
+      the server restarts, rather than going on without that address.
+    - Web interface: /torbulkexitlist answers are worked out one at a
+      time. Keeping them (0.5.1) didn't help against a client asking about
+      a new destination every time, which could still take every core.
+      Such answers no longer push out those without parameters, and
+      errors aren't kept.
+    - Web interface: a connection whose client became a trusted proxy
+      while it was open (by reconfiguration) stayed counted for good.
+
+  o Other:
+    - The integration test covers IPv6.
+
   o Upgrading:
     - Nothing is needed to keep serving IPv4 as before. To serve IPv6
       clients, add a DNSListenAddress (and HTTPListenAddress) for an IPv6
@@ -39,7 +53,12 @@
       use tordnsel_exit_addresses{family="ipv4"} for the old number.
     - DNS names made of five to 31 labels of one hex digit each below the
       zone are now empty non-terminals (prefixes of IPv6 nibble names)
-      rather than nonexistent.
+      rather than nonexistent. So are unlisted IPv4 addresses that could
+      be such prefixes, e.g. 1.0.0.2: those answer NOERROR without
+      records instead of NXDOMAIN. Either means "not listed".
+    - A descriptor can advertise any IPv6 address as its own, and nothing
+      checks yet that it is: treat IPv6 answers with more care than
+      IPv4 ones in anything that blocks addresses automatically.
 
 0.5.1 - 2026-12-23
   o Security (from an audit of 0.5.0):

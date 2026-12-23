@@ -39,7 +39,8 @@ tests show at most 32 relays exiting from any one address.
 Assume \fBZoneOfAuthority\fR is "exitlist.example.com". Addresses in query
 names are written in reverse, as in other DNSBLs. A listed name has an A record
 of 127.0.0.2 and a TXT record explaining the listing; an unlisted name doesn't
-exist (NXDOMAIN). 127.0.0.2 is always listed, for testing.
+exist (NXDOMAIN), or has no records if it is also the beginning of longer
+names. 127.0.0.2 is always listed, for testing.
 .TP
 \fB{IP1}.{port}.{IP2}.ip-port.\fR\fIzone\fP
 Listed iff there is a Tor exit at \fIIP1\fR that permits connections to
@@ -70,7 +71,7 @@ ip6.arpa). In "ip-port" queries both addresses must then be IPv6, and a "me"
 query about an IPv6 address must come from an IPv6 host (or give an IPv6
 client subnet): a connection from an IPv6 exit address can only go to an IPv6
 destination. A relay is listed at an IPv6 address if its descriptor
-advertises it (an \fBor-address\fR line) and its IPv6 exit policy summary
+advertises it (in its first \fBor-address\fR line) and its IPv6 exit policy summary
 (\fBipv6-policy\fR) accepts connections to the port asked about, or to some
 port for \fB{IP}.\fR\fIzone\fR. Relays give their IPv6 exit policies by port
 only, so the destination address doesn't matter, and there are no IPv6
@@ -486,7 +487,8 @@ until a timeout occurs.
 .PP
 Exits are listed at IPv6 addresses only as their descriptors advertise them
 (or-address): exit tests are made over IPv4 only, so an exit whose IPv6
-traffic leaves from another address isn't found at it.
+traffic leaves from another address isn't found at it. Nor is it checked that an
+advertised IPv6 address really is the relay's.
 
 .SH AUTHORS
 tup <tup.tuple@googlemail.com>. Maintained by Masayuki Hatta

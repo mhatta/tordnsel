@@ -222,4 +222,5 @@ DNS and HTTP answers. See [tests/integration/README.md](tests/integration/README
 
 Exits are listed at IPv6 addresses only as their descriptors advertise them:
 exit tests are made over IPv4 only, so an exit whose IPv6 traffic leaves from
-another address isn't found at it. See [TODO.md](TODO.md).
+another address isn't found at it. Nor is it checked that an advertised IPv6
+address really is the relay's, so take care when blocking by IPv6 answers. See [TODO.md](TODO.md).
