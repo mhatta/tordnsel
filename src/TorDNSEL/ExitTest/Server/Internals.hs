@@ -237,8 +237,7 @@ handleMessage conf s (NewClient sock addr)
 handleMessage conf s (Reconfigure reconf signal) = do
   when (conf /= newConf) $
     log Notice "Reconfiguring exit test server."
-  when (limitDiff /= 0) $
-    signalQSemN (handlerSem s) (fromIntegral limitDiff)
+  changeHandlerLimit (handlerSem s) (fromIntegral limitDiff)
   if etscfListenAddrs conf == etscfListenAddrs newConf
     then signal >> return (newConf, s)
     else do
@@ -331,3 +330,11 @@ reconfigureExitTestServer reconf (ExitTestServer send tid) =
 terminateExitTestServer :: Maybe Int -> ExitTestServer -> IO ()
 terminateExitTestServer mbWait (ExitTestServer send tid) =
   terminateThread mbWait tid (send $ Terminate NormalExit)
+
+-- | Raise or lower the number of handlers the semaphore admits by the given
+-- amount. Lowering it below the number of handlers running admits no new
+-- one until enough of them have finished: base's 'QSemN' counts a negative
+-- 'signalQSemN' that way (tested in "TorDNSEL.ExitTest.Tests", since it's
+-- not documented).
+changeHandlerLimit :: QSemN -> Int -> IO ()
+changeHandlerLimit sem diff = when (diff /= 0) $ signalQSemN sem diff

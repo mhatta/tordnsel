@@ -126,6 +126,7 @@ test-suite runtests
                     TorDNSEL.DNS.Tests
                     TorDNSEL.DNS.Server.Tests
                     TorDNSEL.ExitList.Tests
+                    TorDNSEL.ExitTest.Tests
                     TorDNSEL.Fixtures
                     TorDNSEL.Properties
                     TorDNSEL.TorControl.Tests

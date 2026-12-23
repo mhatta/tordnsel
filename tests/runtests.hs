@@ -26,6 +26,7 @@ import qualified TorDNSEL.Directory.Tests as Directory
 import qualified TorDNSEL.DNS.Tests as DNS
 import qualified TorDNSEL.DNS.Server.Tests as DNS.Server
 import qualified TorDNSEL.ExitList.Tests as ExitList
+import qualified TorDNSEL.ExitTest.Tests as ExitTest
 import qualified TorDNSEL.Properties as Properties
 import qualified TorDNSEL.TorControl.Tests as TorControl
 import qualified TorDNSEL.Web.Tests as Web
@@ -41,4 +42,4 @@ main = do
   where
    runTests = runTestTT . TestList $
     [ Config.tests, Directory.tests, DNS.tests, DNS.Server.tests
-    , ExitList.tests, TorControl.tests, Web.tests, Properties.tests ]
+    , ExitList.tests, ExitTest.tests, TorControl.tests, Web.tests, Properties.tests ]
