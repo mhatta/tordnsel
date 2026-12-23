@@ -59,6 +59,9 @@ tests = TestList . map TestCase $
   , Nothing @=? fmap cfDNSListenAddress (hush . makeConfig $
                   M.insert "dnslistenaddress" "127.0.0.1:53\n127.0.0.1:53" config)
   , Just [] @=? fmap cfHTTPListenAddress (hush (makeConfig config))
+  -- given without an address (which would mean not listening at all)
+  , Nothing @=? fmap cfDNSListenAddress (hush . makeConfig $
+                  M.insert "dnslistenaddress" "" config)
   -- exit test addresses to ignore (given twice, joined by a newline), and
   -- whether to require the Running flag; neither has to be given
   , Just ([Net4 0x64400000 0xffc00000, Net4 0xc0000221 0xffffffff], True)

@@ -233,6 +233,8 @@ makeConfig conf =
         addrs <- mapM (\v -> parse (B.pack item) (M.singleton (B.map toLower
                                 (B.pack item)) v) >>= checkInet item)
                       (filter (not . B.null) (B.lines val))
+        when (null addrs) $
+          throwError $ cat "\"" item "\" gives no address."
         when (length addrs > maxListenAddresses) $
           throwError $ cat "\"" item "\" may be given at most "
                            maxListenAddresses " times."
