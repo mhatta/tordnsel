@@ -49,6 +49,8 @@ module TorDNSEL.Util (
   , untilM_
   , muntil
   , inet_htoa
+  , inet_htoa6
+  , addressGroups6
   , encodeBase16
   , split
   , unsnoc
@@ -123,6 +125,7 @@ import Data.Char
   , isHexDigit )
 import qualified Data.List as L
 import Data.List (intersperse)
+import Numeric (showHex)
 import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Internal as B (c2w)
@@ -372,6 +375,33 @@ muntil p a = a >>= \a' ->
 inet_htoa :: HostAddress -> String
 inet_htoa addr =
   concat . intersperse "." . map (show . (0xff .&.) . shiftR addr) $ [24,16..0]
+
+-- | Convert an IPv6 address to a 'String' in the form RFC 5952 recommends:
+-- lower case, no leading zeros, and the longest run of two or more zero
+-- groups (the first, if there are several) written as @::@.
+inet_htoa6 :: HostAddress6 -> String
+inet_htoa6 addr = case longestZeroRun of
+  Just (start, len) ->
+    groups (take start gs) ++ "::" ++ groups (drop (start + len) gs)
+  Nothing -> groups gs
+  where
+    gs = addressGroups6 addr
+    groups = concat . intersperse ":" . map (`showHex` "")
+    -- (start, length) of each run of zero groups
+    zeroRuns _ [] = []
+    zeroRuns i xs@(x:_)
+      | x == 0    = let n = length (takeWhile (== 0) xs)
+                    in (i, n) : zeroRuns (i + n) (drop n xs)
+      | otherwise = zeroRuns (i + 1 :: Int) (drop 1 xs)
+    longestZeroRun = case filter ((>= 2) . snd) (zeroRuns 0 gs) of
+      [] -> Nothing
+      r : rs -> Just $ L.foldl' (\a@(_, n) b@(_, m) -> if m > n then b else a)
+                                r rs
+
+-- | The eight 16-bit groups of an IPv6 address.
+addressGroups6 :: HostAddress6 -> [Word32]
+addressGroups6 (a, b, c, d) =
+  concat [ [w `shiftR` 16, w .&. 0xffff] | w <- [a, b, c, d] ]
 
 -- | Encode a 'ByteString' in base16.
 encodeBase16 :: ByteString -> ByteString

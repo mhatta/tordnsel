@@ -26,7 +26,58 @@ import TorDNSEL.Util
 
 tests = TestList [ TestCase descriptorParses, fingerprint, TestCase exitPolicy
                  , TestCase modernDescriptor, TestCase modernStatuses
-                 , TestCase statusLines, TestCase modernPolicies ]
+                 , TestCase statusLines, TestCase modernPolicies
+                 , TestCase ipv6Descriptor, TestCase portPolicies
+                 , TestCase showIPv6 ]
+
+-- | A descriptor with an IPv6 OR address and an IPv6 exit policy summary;
+-- malformed IPv6 lines lose only themselves.
+ipv6Descriptor = do
+  doc <- B.lines `fmap` B.readFile "tests/data/descriptor-0.4.9.txt"
+  let with extra = case break ("published " `B.isPrefixOf`) doc of
+        (before, after) -> before ++ extra ++ after
+      parse ls = case parseDescriptors (parseDocument ls) of
+        [Right d] -> return d
+        other -> fail $ "unexpected parse: " ++
+                   show (map (either (Left . ($ "")) Right) other)
+  d <- parse $ with [ "or-address [2001:db8::13]:5006"
+                    , "or-address 192.0.2.13:5006"
+                    , "ipv6-policy accept 80,443,6660-6669" ]
+  [(0x20010db8, 0, 0, 0x13)] @=? descOrAddrs6 d
+  PortPolicy Accept [(Port 80, Port 80), (Port 443, Port 443),
+                     (Port 6660, Port 6669)] @=? descIPv6Policy d
+  True @=? descExits6 d
+  ip "127.0.0.13" @=? descListenAddr d
+  -- no ipv6-policy line: no IPv6 exit
+  d' <- parse $ with ["or-address [2001:db8::13]:5006"]
+  False @=? descExits6 d'
+  -- malformed lines are ignored, the descriptor isn't
+  d'' <- parse $ with ["or-address [2001:db8::zz]:5006", "ipv6-policy maybe 80"]
+  ([], False) @=? (descOrAddrs6 d'', descExits6 d'')
+
+-- | IPv6 exit policy summaries.
+portPolicies = do
+  let parse = either (error . ($ "")) id . parsePortPolicy
+  True  @=? portPolicyAccepts (parse "accept 80,443") (Port 443)
+  False @=? portPolicyAccepts (parse "accept 80,443") (Port 22)
+  False @=? portPolicyAccepts (parse "reject 1-1024") (Port 25)
+  True  @=? portPolicyAccepts (parse "reject 1-1024") (Port 8080)
+  True  @=? portPolicyAcceptsSome (parse "reject 25,119,135-139")
+  False @=? portPolicyAcceptsSome (parse "reject 1-65535")
+  False @=? portPolicyAcceptsSome (parse "reject 1-30000,29000-65535")
+  True  @=? portPolicyAcceptsSome (parse "reject 1-30000,30002-65535")
+  False @=? portPolicyAcceptsSome rejectAllPorts
+  Nothing @=? hush (parsePortPolicy "accept 80-79")
+  Nothing @=? hush (parsePortPolicy "accept")
+
+-- | IPv6 addresses are written as RFC 5952 recommends.
+showIPv6 = do
+  "2001:db8::1" @=? inet_htoa6 (0x20010db8, 0, 0, 1)
+  "::1" @=? inet_htoa6 (0, 0, 0, 1)
+  "::" @=? inet_htoa6 (0, 0, 0, 0)
+  "2001:db8:0:1:1:1:1:1" @=? inet_htoa6 (0x20010db8, 1, 0x10001, 0x10001)
+  "2001:0:0:1::1" @=? inet_htoa6 (0x20010000, 1, 0, 1)
+  "fe80::" @=? inet_htoa6 (0xfe800000, 0, 0, 0)
 
 -- | A router descriptor published by Tor 0.4.9.6 (from a chutney network).
 modernDescriptor = do

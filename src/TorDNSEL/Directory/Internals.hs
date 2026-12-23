@@ -24,6 +24,8 @@ module TorDNSEL.Directory.Internals (
   -- * Router descriptors
     Descriptor(..)
   , mkDescriptor
+  , withIPv6
+  , maxOrAddresses6
   , parseDescriptor
   , parseDescriptors
 
@@ -54,6 +56,13 @@ module TorDNSEL.Directory.Internals (
   , maxUndecidedRects
   , maxUndecidedRectsOnce
   , privateNetworks
+
+  -- * IPv6 exit policy summaries
+  , PortPolicy(..)
+  , rejectAllPorts
+  , parsePortPolicy
+  , portPolicyAccepts
+  , portPolicyAcceptsSome
   ) where
 
 import Control.Monad (when, unless, liftM)
@@ -73,7 +82,7 @@ import Data.Time (UTCTime)
 import Data.Time.Clock.POSIX
   (POSIXTime, utcTimeToPOSIXSeconds, posixSecondsToUTCTime)
 import Data.Word (Word32)
-import Network.Socket (HostAddress)
+import Network.Socket (HostAddress, HostAddress6)
 
 import TorDNSEL.Document
 import TorDNSEL.Util
@@ -104,12 +113,25 @@ data Descriptor = Desc
     -- 'TorDNSEL.ExitList.listKey'), and filled in by the network state
     -- manager, which knows the lists, when the descriptor arrives or the
     -- lists change. A list missing here is worked out when asked.
-    descListHits :: !(Map ByteString Bool) }
+    descListHits :: !(Map ByteString Bool),
+    -- | The IPv6 addresses at which this router accepts connections (its
+    -- @or-address@ lines), at most 'maxOrAddresses6'.
+    descOrAddrs6 :: ![HostAddress6],
+    -- | Which ports this router accepts connections to on IPv6 addresses
+    -- (its @ipv6-policy@ line; with none, it doesn't exit to IPv6).
+    descIPv6Policy :: !PortPolicy,
+    -- | Does it exit to IPv6 at all? Worked out once, like
+    -- 'descExitsAnywhere'.
+    descExits6 :: !Bool }
 
 instance Show Descriptor where
   showsPrec _ d = cat (descRouterID d) ' ' (inet_htoa $ descListenAddr d) ' '
     (posixSecondsToUTCTime $ descPublished d) '\n'
     (L.foldl' (.) id (map (\p -> shows p . ('\n' :)) (descExitPolicy d)))
+    (L.foldl' (.) id [ ("or-address [" ++) . (inet_htoa6 a ++) . ("]\n" ++)
+                     | a <- descOrAddrs6 d ])
+    (if descIPv6Policy d == rejectAllPorts then id
+     else ("ipv6-policy " ++) . shows (descIPv6Policy d) . ('\n' :))
 
 -- | Make a descriptor from its fields, working out 'descExitsAnywhere' from
 -- the exit policy. That's done once per descriptor, so it may take more
@@ -118,9 +140,22 @@ instance Show Descriptor where
 mkDescriptor :: HostAddress -> POSIXTime -> RouterID -> ExitPolicy -> Descriptor
 mkDescriptor addr time rid policy =
   Desc addr time rid policy (fromMaybe True anywhere) (isNothing anywhere)
-       M.empty
+       M.empty [] rejectAllPorts False
   where anywhere = exitPolicyAcceptsSomeBounded maxUndecidedRectsOnce
                                                 [wholeRect] policy
+
+-- | Give a descriptor IPv6 addresses (at most 'maxOrAddresses6' are kept)
+-- and an IPv6 exit policy summary.
+withIPv6 :: [HostAddress6] -> PortPolicy -> Descriptor -> Descriptor
+withIPv6 addrs policy d =
+  d { descOrAddrs6 = take maxOrAddresses6 (L.nub addrs)
+    , descIPv6Policy = policy
+    , descExits6 = portPolicyAcceptsSome policy }
+
+-- | The most IPv6 addresses we keep for one router. Tor publishes one; the
+-- bound keeps a descriptor from tying a router to any number of them.
+maxOrAddresses6 :: Int
+maxOrAddresses6 = 8
 
 -- | Parse a router descriptor. Return the result or 'throwError' in the monad
 -- if the format is invalid.
@@ -131,9 +166,22 @@ parseDescriptor items =
     time       <- parsePOSIXTime =<< findArg (B.pack "published")   items
     fp         <- parseRouterID  =<< findArg (B.pack "fingerprint") items
     exitPolicy <- parseExitPolicy . filter isRule $ items
-    return $! mkDescriptor address time fp exitPolicy
+    -- The IPv6 parts are optional, and a malformed line only loses itself:
+    -- it would be wrong to drop the router's IPv4 address over it.
+    let addrs6 = [ a | Item k (Just arg) _ <- items, k == B.pack "or-address"
+                     , Just a <- [orAddress6 arg] ]
+        policy6 = maybe rejectAllPorts id $
+                    hush . parsePortPolicy =<< hush (findArg (B.pack "ipv6-policy") items)
+    return $! withIPv6 addrs6 policy6 (mkDescriptor address time fp exitPolicy)
   where
     isRule = (\k -> k == (B.pack "accept") || k == B.pack("reject")) . iKey
+
+    -- "[2001:db8::1]:9001"; IPv4 or-addresses are ignored.
+    orAddress6 arg
+      | Just ('[', rest) <- B.uncons arg
+      , (a, rest') <- B.break (== ']') rest
+      , B.pack "]:" `B.isPrefixOf` rest' = hush (inet_atoh6 a)
+      | otherwise = Nothing
 
     parseRouter router
       | _:address:_ <- B.splitWith isSpace router = inet_atoh address
@@ -148,6 +196,61 @@ parseDescriptor items =
 -- | Parse a 'Document' containing multiple router descriptors.
 parseDescriptors :: Document -> [Either ShowS Descriptor]
 parseDescriptors = parseSubDocs (B.pack "router") parseDescriptor
+
+--------------------------------------------------------------------------------
+-- IPv6 exit policy summaries
+
+-- | An exit policy summary, as in a descriptor's @ipv6-policy@ line: the
+-- ports to which connections are accepted (or, for 'Reject', all ports but
+-- these), on any address.
+data PortPolicy = PortPolicy !RuleType ![(Port, Port)]
+  deriving (Eq, Show)
+
+-- | The summary of a router that doesn't exit to IPv6.
+rejectAllPorts :: PortPolicy
+rejectAllPorts = PortPolicy Accept []
+
+-- | Parse a policy summary such as @accept 80,443,6660-6669@. Return the
+-- result or 'throwError' in the monad if the format is invalid.
+parsePortPolicy :: MonadError ShowS m => ByteString -> m PortPolicy
+parsePortPolicy bs = case filter (not . B.null) (B.splitWith isSpace bs) of
+  [kind, ports] -> do
+    t <- if kind == B.pack "accept" then return Accept
+         else if kind == B.pack "reject" then return Reject
+         else throwError $ cat "Malformed policy summary " (esc 64 bs) '.'
+    ranges <- mapM range (B.split ',' ports)
+    return $! PortPolicy t ranges
+  _ -> throwError $ cat "Malformed policy summary " (esc 64 bs) '.'
+  where
+    range r = case B.split '-' r of
+      [p] -> do p' <- parsePort p; return (p', p')
+      [b, e] -> do
+        b' <- parsePort b
+        e' <- parsePort e
+        when (b' > e') $
+          throwError $ cat "Malformed port range " (esc 16 r) '.'
+        return (b', e')
+      _ -> throwError $ cat "Malformed port range " (esc 16 r) '.'
+
+-- | Does the summary accept connections to the port?
+portPolicyAccepts :: PortPolicy -> Port -> Bool
+portPolicyAccepts (PortPolicy t ranges) p =
+  (t == Accept) == any (\(b, e) -> b <= p && p <= e) ranges
+
+-- | Does the summary accept connections to some port (1 to 65535)?
+portPolicyAcceptsSome :: PortPolicy -> Bool
+portPolicyAcceptsSome (PortPolicy Accept ranges) =
+  any (\(_, e) -> e >= Port 1) ranges
+portPolicyAcceptsSome (PortPolicy Reject ranges) = go (1 :: Int) sorted
+  where
+    sorted = L.sort [ (fromIntegral (unPort b), fromIntegral (unPort e))
+                    | (b, e) <- ranges ]
+    -- Is some port from n up not covered by the remaining ranges?
+    go n _ | n > 65535 = False
+    go _ [] = True
+    go n ((b, e):rest)
+      | b > n     = True
+      | otherwise = go (max n (e + 1)) rest
 
 --------------------------------------------------------------------------------
 -- Router status entries
