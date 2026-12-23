@@ -406,14 +406,24 @@ rateLimiting = TestCase $ do
   -- networks whose buckets have filled up again are forgotten
   let (_, rl6) = rateLimit 2 103 (v4 "198.51.100.1") rl3
   M.keys (rlBuckets rl6) @=? [rateKey (v4 "198.51.100.1")]
-  -- at most so many networks are tracked; others are treated as limited
-  let step (ds, rl) a = let (d, rl') = rateLimitWith 2 5 100 (v4 a) rl
+  -- at most so many networks are tracked; others share a bucket with their
+  -- wider network (an IPv4 /16), of which a quarter as many are tracked
+  -- (at least one); beyond that, they're treated as limited
+  let step (ds, rl) a = let (d, rl') = rateLimitWith 2 1 100 (v4 a) rl
                         in (d : ds, rl')
       (ds7, rl7) = L.foldl' step ([], emptyRateLimiter)
-                     ["192.0.2.1", "192.0.3.1", "192.0.4.1", "192.0.5.1"
-                     , "192.0.2.2"]
-  [Allow, Allow, Slip, Drop, Allow] @=? reverse ds7
-  2 @=? M.size (rlBuckets rl7)
+                     [ "192.0.2.1", "192.0.3.1"   -- tracked
+                     , "192.0.4.1", "192.0.5.1"   -- in 192.0.0.0/16
+                     , "192.0.2.2"                -- tracked, out of tokens
+                     , "198.51.100.1", "203.0.113.1" ]  -- nowhere to go
+  [Allow, Allow, Allow, Allow, Slip, Slip, Drop] @=? reverse ds7
+  (2, [Wide4 (ip "192.0.0.0")]) @=?
+    (M.size (rlBuckets rl7), M.keys (rlOverflowBuckets rl7))
+  -- the wider network has four times the rate: four queries in all, then
+  -- limited
+  let (ds8, _) = L.foldl' step ([], rl7)
+                   ["192.0.6.1", "192.0.7.1", "192.0.8.1"]
+  [Allow, Allow, Slip] @=? reverse ds8
   -- loopback can't be spoofed from outside: not limited
   (True, True, True, False, False) @=?
     ( isLoopback (v4 "127.0.0.1"), isLoopback (v4 "127.1.2.3")

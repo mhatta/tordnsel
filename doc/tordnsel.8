@@ -322,7 +322,9 @@ queries. Of the queries over the limit, every second one gets a truncated
 response, so that real clients retry over TCP, and the rest are dropped. This
 keeps the server from being used to flood a spoofed address. At most 100,000
 client networks are tracked; while that many are, queries from other
-networks are treated as over the limit. Note that a busy
+networks share a limit of 4 \fINUM\fR with their wider network (an IPv4 /16
+or an IPv6 /32), of which up to 25,000 are tracked, and beyond that are
+treated as over the limit. Note that a busy
 recursive resolver sends many queries from one network, so set this well above
 what your resolvers send. TCP and loopback (127.0.0.0/8, ::1) are not limited;
 0 turns the limit off. (Default: 100)

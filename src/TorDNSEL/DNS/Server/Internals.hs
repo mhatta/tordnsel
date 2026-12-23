@@ -740,12 +740,17 @@ data RateLimiter = RateLimiter
   { rlBuckets   :: !(M.Map RateKey Bucket)
   , rlLastPurge :: !POSIXTime
     -- | Queries refused because we track too many networks already.
-  , rlOverflow  :: !Int }
+  , rlOverflow  :: !Int
+    -- | Buckets for the wider networks ('overflowKey') of clients that came
+    -- while 'rlBuckets' was full.
+  , rlOverflowBuckets :: !(M.Map RateKey Bucket) }
 
 -- | A client network: an IPv4 /24 or an IPv6 /56. Rate limiting by network
 -- rather than by address stops an attacker from spreading spoofed queries
 -- over neighbouring addresses, as other response rate limiting schemes do.
+-- 'Wide4' and 'Wide6' are the wider networks of 'overflowKey'.
 data RateKey = Net4 !Word32 | Net6 !Word32 !Word32
+             | Wide4 !Word32 | Wide6 !Word32
   deriving (Eq, Ord, Show)
 
 -- | Tokens left, when they were last counted, and how many queries have been
@@ -755,14 +760,28 @@ data Bucket = Bucket !Double !POSIXTime !Int
 
 -- | No clients seen.
 emptyRateLimiter :: RateLimiter
-emptyRateLimiter = RateLimiter M.empty 0 0
+emptyRateLimiter = RateLimiter M.empty 0 0 M.empty
 
 -- | The most client networks we keep track of. Queries spoofed from random
 -- networks could otherwise make the state grow with the query rate. While we
--- track this many, queries from other networks are treated as over their
--- limit (so every second one still gets a truncated response).
+-- track this many, queries from other networks share a bucket with their
+-- wider network ('overflowKey'), of which we track up to a quarter as many;
+-- when those are full too, they're treated as over their limit (so every
+-- second one still gets a truncated response).
 maxRateBuckets :: Int
 maxRateBuckets = 100000
+
+-- | The wider network a client counts in while 'rlBuckets' is full: an IPv4
+-- /16 or an IPv6 /32, allowed 'overflowRateFactor' times the rate. A flood
+-- spoofed from many networks then takes the wider networks' share, rather
+-- than every new client's.
+overflowKey :: RateKey -> RateKey
+overflowKey (Net4 a)   = Wide4 (a .&. 0xffff0000)
+overflowKey (Net6 a _) = Wide6 a
+overflowKey k          = k
+
+overflowRateFactor :: Double
+overflowRateFactor = 4
 
 -- | Given the number of responses per second allowed to each client network,
 -- the current time and a query's source, decide what to do with the query.
@@ -778,29 +797,40 @@ rateLimit = rateLimitWith maxRateBuckets
 -- | 'rateLimit' tracking at most the given number of networks.
 rateLimitWith :: Int -> Int -> POSIXTime -> SockAddr -> RateLimiter
               -> (RateDecision, RateLimiter)
-rateLimitWith maxBuckets rate now src (RateLimiter buckets lastPurge overflow)
-  | not (key `M.member` buckets'), M.size buckets' >= maxBuckets =
-      ( if even overflow then Slip else Drop
-      , RateLimiter buckets' lastPurge' (overflow + 1) )
+rateLimitWith maxBuckets rate now src
+              (RateLimiter buckets lastPurge overflow wide)
+  -- a network we track, or room for one more
+  | key `M.member` buckets' || M.size buckets' < maxBuckets =
+      let (d, b) = charge rate' key buckets'
+      in (d, RateLimiter (M.insert key b buckets') lastPurge' overflow wide')
+  -- full: count it in its wider network
+  | wkey `M.member` wide' || M.size wide' < maxWide =
+      let (d, b) = charge (rate' * overflowRateFactor) wkey wide'
+      in (d, RateLimiter buckets' lastPurge' overflow (M.insert wkey b wide'))
   | otherwise =
-      (decision, RateLimiter (M.insert key bucket' buckets') lastPurge' overflow)
+      ( if even overflow then Slip else Drop
+      , RateLimiter buckets' lastPurge' (overflow + 1) wide' )
   where
     rate' = fromIntegral rate :: Double
     key = rateKey src
-    Bucket tokens _ refused = refill now $
-      M.findWithDefault (Bucket rate' now 0) key buckets
-    (decision, bucket')
-      | tokens >= 1  = (Allow, Bucket (tokens - 1) now refused)
-      | even refused = (Slip,  Bucket tokens now (refused + 1))
-      | otherwise    = (Drop,  Bucket tokens now (refused + 1))
-    refill t (Bucket k t0 n) =
-      Bucket (min rate' (k + rate' * realToFrac (t - t0))) t n
+    wkey = overflowKey key
+    maxWide = max 1 (maxBuckets `div` 4)
+    charge r k m =
+      let Bucket tokens _ refused = refill r now $
+            M.findWithDefault (Bucket r now 0) k m
+      in if tokens >= 1 then (Allow, Bucket (tokens - 1) now refused)
+         else if even refused then (Slip, Bucket tokens now (refused + 1))
+         else (Drop, Bucket tokens now (refused + 1))
+    refill r t (Bucket k t0 n) =
+      Bucket (min r (k + r * realToFrac (t - t0))) t n
     -- Forget networks whose buckets are full again, at most once a second.
-    (buckets', lastPurge')
+    (buckets', wide', lastPurge')
       | now - lastPurge >= 1 =
-          (M.filter (\b -> not (full (refill now b))) buckets, now)
-      | otherwise = (buckets, lastPurge)
-    full (Bucket k _ _) = k >= rate'
+          ( M.filter (not . full rate') buckets
+          , M.filter (not . full (rate' * overflowRateFactor)) wide
+          , now )
+      | otherwise = (buckets, wide, lastPurge)
+    full r b = let Bucket k _ _ = refill r now b in k >= r
 
 -- | Queries over loopback can't be spoofed from outside the host (the kernel
 -- drops such packets), and often come from a local resolver serving many
