@@ -252,8 +252,12 @@ renderMetrics version s start now ns = B.pack . unlines $ concat
       [("", fromIntegral . length $
               filter (descriptorAcceptsDestination anyDestination) listed)]
   , metric "tordnsel_exit_addresses" "gauge"
-      "Addresses listed as exit addresses (from descriptors and exit tests)."
-      [("", fromIntegral . length $ exitAddressesTo now ns anyDestination)]
+      "Addresses listed as exit addresses, by family (IPv4 from descriptors \
+      \and exit tests, IPv6 from descriptors)."
+      [ ("{family=\"ipv4\"}",
+          fromIntegral . length $ exitAddressesTo now ns anyDestination)
+      , ("{family=\"ipv6\"}",
+          fromIntegral . length $ exitAddressesTo6 now ns DestAny6) ]
   , metric "tordnsel_tested_exit_addresses" "gauge"
       "Exit addresses found by our exit tests."
       [("", sum [ fromIntegral (M.size (tstAddresses t))
