@@ -66,6 +66,8 @@ module TorDNSEL.Web.Internals (
   , cacheable
   , cachedResponse
   , bulkCacheTTL
+  , bulkCacheSize
+  , bulkCache
   , metricsResponse
   , clientAddress
   , urlDecode
@@ -330,16 +332,15 @@ serveClient conf waitForHead client clientAddr = do
 --------------------------------------------------------------------------------
 -- Caching the bulk lists
 
--- | Requests whose answers list the whole network, and depend on nothing but
--- the network state and the time: @\/exit-addresses@, and
--- @\/torbulkexitlist@ without parameters. Working one out takes a pass over
--- every router, so we keep it for a while rather than redo it for every
--- client.
+-- | Requests whose answers depend on nothing but the network state, the time
+-- and the request itself: @\/exit-addresses@, and @\/torbulkexitlist@ with
+-- or without parameters. Working one out takes a pass over every router, so
+-- we keep it for a while rather than redo it for every client.
 cacheable :: Request -> Bool
 cacheable req =
   reqMethod req `elem` [B.pack "GET", B.pack "HEAD"] &&
-  null (reqQuery req) &&
-  reqPath req `elem` [B.pack "/exit-addresses", B.pack "/torbulkexitlist"]
+  (reqPath req == B.pack "/torbulkexitlist" ||
+   (reqPath req == B.pack "/exit-addresses" && null (reqQuery req)))
 
 -- | How long, in seconds, we keep an answer from 'cacheable' while the
 -- network state stays the same. (The answers change with time too: routers
@@ -347,10 +348,21 @@ cacheable req =
 bulkCacheTTL :: POSIXTime
 bulkCacheTTL = 60
 
--- | The answers we keep, by path: the network state each was worked out
--- from, when, and the answer (to @GET@).
+-- | The most answers we keep. @\/torbulkexitlist?ip=...&port=...@ makes one
+-- per destination, so without a bound a client asking about ever new
+-- destinations would fill memory.
+bulkCacheSize :: Int
+bulkCacheSize = 256
+
+-- | The key we keep an answer under: the path and the query parameters.
+cacheKey :: Request -> (ByteString, [(ByteString, ByteString)])
+cacheKey req = (reqPath req, reqQuery req)
+
+-- | The answers we keep, by 'cacheKey': the network state each was worked
+-- out from, when, and the answer (to @GET@).
 bulkCache
-  :: IORef (M.Map ByteString (StableName NetworkState, POSIXTime, Response))
+  :: IORef (M.Map (ByteString, [(ByteString, ByteString)])
+                  (StableName NetworkState, POSIXTime, Response))
 {-# NOINLINE bulkCache #-}
 bulkCache = unsafePerformIO $ newIORef M.empty
 
@@ -363,15 +375,20 @@ cachedResponse now ns req answer = do
   name <- makeStableName $! ns
   cache <- readIORef bulkCache
   let isHead = reqMethod req == B.pack "HEAD"
-  case M.lookup (reqPath req) cache of
-    Just (name', made, resp)
-      | name' == name && now - made < bulkCacheTTL && now >= made ->
-          return resp { respHead = isHead }
+      key = cacheKey req
+      fresh (name', made, _) = name' == name && now - made < bulkCacheTTL &&
+                               now >= made
+  case M.lookup key cache of
+    Just e@(_, _, resp) | fresh e -> return resp { respHead = isHead }
     _ -> do
       let resp = answer { respHead = False }
       _ <- E.evaluate (respBody resp)
       atomicModifyIORef' bulkCache $ \c ->
-        (M.insert (reqPath req) (name, now, resp) c, ())
+        let c' = M.filter fresh c
+            -- Still full of fresh answers: drop one to make room.
+            c'' | M.size c' >= bulkCacheSize = M.deleteMin c'
+                | otherwise                  = c'
+        in (M.insert key (name, now, resp) c'', ())
       return resp { respHead = isHead }
 
 -- | Answer a request for @\/metrics@: Prometheus metrics, for the clients in

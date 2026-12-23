@@ -14,6 +14,7 @@ module TorDNSEL.Web.Tests (tests) where
 import Control.Concurrent (threadDelay)
 import qualified Control.Exception as E
 import qualified Data.ByteString.Char8 as B
+import Data.IORef (readIORef)
 import qualified Data.Map as M
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Network.Socket
@@ -37,7 +38,7 @@ tests = TestList [ requests, json, TestCase endpoints, TestCase limits
                  , TestCase terminateAfterRequest, TestCase bulkCaching ]
 
 -- | The bulk lists are kept for a while, for as long as the network state
--- stays the same; and only those are.
+-- stays the same, each query apart; and only those are.
 bulkCaching :: IO ()
 bulkCaching = do
   let req path = maybe (error "bad request") id . parseRequest $
@@ -48,7 +49,8 @@ bulkCaching = do
       ns2 = emptyNetworkState { nsAddrs = M.singleton 1 mempty }
   True  @=? cacheable bulk
   True  @=? cacheable (req "/exit-addresses")
-  False @=? cacheable (req "/torbulkexitlist?ip=1.2.3.4&port=80")
+  True  @=? cacheable (req "/torbulkexitlist?ip=1.2.3.4&port=80")
+  False @=? cacheable (req "/exit-addresses?x=1")
   False @=? cacheable (req "/api/v1/exit?ip=1.2.3.4")
   r1 <- cachedResponse 1000 ns1 bulk (answer "first")
   -- the same state, soon after: the kept answer
@@ -64,6 +66,20 @@ bulkCaching = do
                   parseRequest (B.pack "HEAD /torbulkexitlist HTTP/1.0")
   r5 <- cachedResponse (1021 + bulkCacheTTL) ns2 headReq (answer "fifth")
   (B.pack "fourth", True) @=? (respBody r5, respHead r5)
+  -- each query has its own answer
+  let q1 = req "/torbulkexitlist?ip=1.2.3.4&port=80"
+      q2 = req "/torbulkexitlist?ip=1.2.3.4&port=443"
+  a1 <- cachedResponse 2000 ns2 q1 (answer "q1")
+  a2 <- cachedResponse 2001 ns2 q2 (answer "q2")
+  a3 <- cachedResponse 2002 ns2 q1 (answer "q1 again")
+  map (B.unpack . respBody) [a1, a2, a3] @?= ["q1", "q2", "q1"]
+  -- and there are no more than bulkCacheSize of them
+  mapM_ (\p -> cachedResponse 2003 ns2
+                 (req ("/torbulkexitlist?ip=1.2.3.4&port=" ++ show p))
+                 (answer "x"))
+        [1 .. bulkCacheSize + 10]
+  n <- M.size `fmap` readIORef bulkCache
+  True @=? n <= bulkCacheSize
 
 -- | One client can't take all the handlers, and must send its request
 -- promptly.
