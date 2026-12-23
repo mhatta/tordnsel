@@ -40,7 +40,7 @@ import TorDNSEL.NetworkState.Types (NetworkState(..), emptyNetworkState)
 tests :: Test
 tests = TestList [ requests, json, TestCase endpoints, TestCase limits
                  , TestCase terminateAfterRequest, TestCase bulkCaching
-                 , TestCase connLimits ]
+                 , TestCase connLimits, TestCase trustedMeanwhile ]
 
 -- | Connections are counted in nested client networks: a /24 and a /16 for
 -- IPv4, a /56, a /48 and a /32 for IPv6.
@@ -172,6 +172,32 @@ limits = do
   r <- timeout 2000000 (NSB.recv c 100)
   fmap (B.isPrefixOf "HTTP/1.1 200") r @=? Just True
   mapM_ close (c : ninth : silent)
+  terminateWebServer Nothing web
+
+-- | A connection is uncounted if it was counted, even if its client has
+-- become a trusted proxy (whose connections aren't counted) meanwhile.
+trustedMeanwhile :: IO ()
+trustedMeanwhile = do
+  listener <- socket AF_INET Stream 0
+  bind listener (SockAddrInet 0 (htonl $ ip "127.0.0.1"))
+  listen listener 32
+  addr <- getSocketName listener
+  web <- startWebServer
+           (WebConfig [listener] M.empty Nothing (return ()) [] [] (return ""))
+  let open1 = do c <- socket AF_INET Stream 0; connect c addr; return c
+      trust ps = reconfigureWebServer (\c -> c { webTrustedProxies = ps }) web
+  silent <- mapM (const open1) [1 .. 8 :: Int]
+  threadDelay 100000
+  trust [Net4 (ip "127.0.0.0") 0xff000000]
+  mapM_ close silent
+  threadDelay 300000
+  trust []
+  c <- open1
+  NSB.sendAll c "GET /api/v1/lists HTTP/1.0\r\n\r\n"
+  r <- E.try (timeout 2000000 (NSB.recv c 100))
+  either (\(_ :: E.IOException) -> Nothing) (fmap (B.isPrefixOf "HTTP/1.1 200")) r
+    @=? Just True
+  close c
   terminateWebServer Nothing web
 
 -- | The server terminates even when told to while a handler is finishing:

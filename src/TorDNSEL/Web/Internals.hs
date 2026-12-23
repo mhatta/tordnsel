@@ -156,8 +156,9 @@ data WebState = WebState
   { webConf         :: !WebConfig
     -- | The threads accepting connections, and the socket each listens on.
   , listenerTids    :: !(M.Map ThreadId Socket)
-    -- | Running handlers and the client each one serves.
-  , handlers        :: !(M.Map ThreadId SockAddr)
+    -- | Running handlers and the client each one counts for in 'perClient',
+    -- if any (a trusted proxy's don't).
+  , handlers        :: !(M.Map ThreadId (Maybe SockAddr))
     -- | How many handlers each client network has.
   , perClient       :: !ConnCounts
     -- | Listener threads we killed ourselves, whose exit signals we ignore.
@@ -215,7 +216,9 @@ startWebServer initConf = do
                 log Debug "Error serving web client " addr ": " e
               Right Nothing -> log Debug "Web client " addr " timed out."
               Right _ -> return ()
-          loop s { handlers = M.insert handler addr (handlers s)
+          loop s { handlers = M.insert handler
+                                (if trusted addr then Nothing else Just addr)
+                                (handlers s)
                  , perClient = if trusted addr then perClient s
                                else fromMaybe (perClient s) $
                                       reserveConn maxPerClient addr
@@ -265,13 +268,11 @@ startWebServer initConf = do
                 else loop s
           | t `S.member` deadListeners s ->
               loop s { deadListeners = S.delete t (deadListeners s) }
-          | Just addr <- M.lookup t (handlers s) -> do
+          | Just counted <- M.lookup t (handlers s) -> do
+              -- Whether the client was counted, not whether it would be now:
+              -- the trusted proxies may have been reconfigured meanwhile.
               let remaining = M.delete t (handlers s)
-                  trusted = maybe False
-                              (matchesAny (webTrustedProxies (webConf s)))
-                              (hostAddressOf addr)
-                  perClient' | trusted   = perClient s
-                             | otherwise = releaseConn addr (perClient s)
+                  perClient' = maybe id releaseConn counted (perClient s)
               case terminateReason s of
                 Just r | M.null remaining -> exit r
                 _ -> loop s { handlers = remaining, perClient = perClient' }
