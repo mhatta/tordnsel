@@ -51,6 +51,17 @@ ipv6Descriptor = do
   -- no ipv6-policy line: no IPv6 exit
   d' <- parse $ with ["or-address [2001:db8::13]:5006"]
   False @=? descExits6 d'
+  -- only the first IPv6 address counts, as for Tor and the authorities: the
+  -- others are unchecked, also when the first is of no use
+  d1 <- parse $ with [ "or-address 192.0.2.13:5006"
+                     , "or-address [2001:db8::13]:5006"
+                     , "or-address [2001:db8::bad]:5006" ]
+  [(0x20010db8, 0, 0, 0x13)] @=? descOrAddrs6 d1
+  mapM_ (\a -> do
+           d2 <- parse $ with [ B.concat ["or-address [", a, "]:5006"]
+                              , "or-address [2001:db8::bad]:5006" ]
+           [] @=? descOrAddrs6 d2)
+        ["::", "::1", "fe80::1", "fc00::1", "ff02::1", "::ffff:192.0.2.1"]
   -- malformed lines are ignored, the descriptor isn't
   d'' <- parse $ with ["or-address [2001:db8::zz]:5006", "ipv6-policy maybe 80"]
   ([], False) @=? (descOrAddrs6 d'', descExits6 d'')

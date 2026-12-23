@@ -26,6 +26,7 @@ module TorDNSEL.Directory.Internals (
   , mkDescriptor
   , withIPv6
   , maxOrAddresses6
+  , isGlobalUnicast6
   , parseDescriptor
   , parseDescriptors
 
@@ -114,8 +115,8 @@ data Descriptor = Desc
     -- manager, which knows the lists, when the descriptor arrives or the
     -- lists change. A list missing here is worked out when asked.
     descListHits :: !(Map ByteString Bool),
-    -- | The IPv6 addresses at which this router accepts connections (its
-    -- @or-address@ lines), at most 'maxOrAddresses6'.
+    -- | The IPv6 address at which this router accepts connections, if any
+    -- (from its @or-address@ lines; at most 'maxOrAddresses6').
     descOrAddrs6 :: ![HostAddress6],
     -- | Which ports this router accepts connections to on IPv6 addresses
     -- (its @ipv6-policy@ line; with none, it doesn't exit to IPv6).
@@ -152,10 +153,19 @@ withIPv6 addrs policy d =
     , descIPv6Policy = policy
     , descExits6 = portPolicyAcceptsSome policy }
 
--- | The most IPv6 addresses we keep for one router. Tor publishes one; the
--- bound keeps a descriptor from tying a router to any number of them.
+-- | The most IPv6 addresses we keep for one router. A descriptor may have
+-- any number of @or-address@ lines, but Tor uses, and the directory
+-- authorities check, only the first IPv6 one. The others are whatever the
+-- relay's operator cares to write there: listing them would let any operator
+-- list other people's addresses.
 maxOrAddresses6 :: Int
-maxOrAddresses6 = 8
+maxOrAddresses6 = 1
+
+-- | Is this a global unicast address (in @2000::\/3@, all that's assigned)?
+-- Not one that's unspecified, loopback, link-local, multicast,
+-- IPv4-mapped and so on, which no exit traffic comes from.
+isGlobalUnicast6 :: HostAddress6 -> Bool
+isGlobalUnicast6 (a, _, _, _) = a .&. 0xe0000000 == 0x20000000
 
 -- | Parse a router descriptor. Return the result or 'throwError' in the monad
 -- if the format is invalid.
@@ -168,8 +178,11 @@ parseDescriptor items =
     exitPolicy <- parseExitPolicy . filter isRule $ items
     -- The IPv6 parts are optional, and a malformed line only loses itself:
     -- it would be wrong to drop the router's IPv4 address over it.
-    let addrs6 = [ a | Item k (Just arg) _ <- items, k == B.pack "or-address"
-                     , Just a <- [orAddress6 arg] ]
+    -- Take the first IPv6 address before asking whether it's a usable one:
+    -- if it isn't, the next is still one nobody has checked.
+    let addrs6 = filter isGlobalUnicast6 . take 1 $
+                   [ a | Item k (Just arg) _ <- items, k == B.pack "or-address"
+                       , Just a <- [orAddress6 arg] ]
         policy6 = maybe rejectAllPorts id $
                     hush . parsePortPolicy =<< hush (findArg (B.pack "ipv6-policy") items)
     return $! withIPv6 addrs6 policy6 (mkDescriptor address time fp exitPolicy)
