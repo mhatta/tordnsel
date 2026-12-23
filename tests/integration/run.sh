@@ -311,6 +311,15 @@ echo
 if [ "$failures" -eq 0 ]; then
   echo "All checks passed."
 else
+  # What the relays were told about IPv6, and what they then advertised.
+  echo "IPv6 in the exits' torrcs and descriptors:"
+  for n in "$nodes"/*e[abc]; do
+    grep -iE '^/?(AddressDisableIPv6|AssumeReachableIPv6|IPv6Exit|ORPort|ExitPolicy|ExitRelay)' \
+      "$n/torrc" | sed "s/^/      ${n##*/}: /" || true
+  done
+  cat "$client"/cached-descriptors* 2>/dev/null |
+    awk '/^router / { r = $2 }
+         /^(or-address|ipv6-policy) / { print "      " r ": " $0 }' | sort -u || true
   echo "$failures check(s) failed. Logs: $work (rerun with KEEP=1 to keep them)."
   exit 1
 fi

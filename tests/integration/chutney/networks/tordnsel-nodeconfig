@@ -16,20 +16,27 @@
 # exit policy (which accepts everything). chutney then leaves it out of the
 # authorities' TestingDirAuthVoteExit list, so the authorities vote the Exit
 # flag for every relay, as older chutney did.
+#
+# AddressDisableIPv6 1, which chutney may set when told to do without IPv6
+# (as ../run.sh does), keeps a relay from advertising the IPv6 address given
+# here. These lines come after chutney's own, and the last value counts.
 Authority = Node(tag="a", authority=True, relay=True,
                  extra_raw_torrc="TestingDirAuthVoteExit *\n")
 ExitA = Node(tag="ea", relay=True, exit=True, ip="10.200.0.11",
              extra_raw_torrc="OutboundBindAddressExit 10.200.0.11\n"
+                             "AddressDisableIPv6 0\n"
                              "ORPort [2001:db8::11]:5911 NoListen\n"
                              "AssumeReachableIPv6 1\n"
                              "IPv6Exit 0\n")
 ExitB = Node(tag="eb", relay=True, exit=True, ip="10.200.0.12",
              extra_raw_torrc="OutboundBindAddressExit 10.200.0.99\n"
+                             "AddressDisableIPv6 0\n"
                              "ORPort [2001:db8::12]:5911 NoListen\n"
                              "AssumeReachableIPv6 1\n"
                              "IPv6Exit 0\n")
 ExitC = Node(tag="ec", relay=True, ip="10.200.0.13",
              extra_raw_torrc="ExitRelay 1\n"
+                             "AddressDisableIPv6 0\n"
                              "ORPort [2001:db8::13]:5913 NoListen\n"
                              "AssumeReachableIPv6 1\n"
                              "IPv6Exit 1\n"
