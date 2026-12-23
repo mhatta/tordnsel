@@ -113,8 +113,22 @@ bulkCaching = do
                  (req ("/torbulkexitlist?ip=1.2.3.4&port=" ++ show p))
                  (answer "x"))
         [1 .. bulkCacheSize + 10]
-  n <- M.size `fmap` readIORef bulkCache
-  True @=? n <= bulkCacheSize
+  n <- (length . filter (not . null . snd) . M.keys) `fmap` readIORef bulkCache
+  bulkCacheSize @=? n
+  -- however many there are, they don't push out the plain lists
+  p1 <- cachedResponse 2000 ns2 bulk (answer "plain")
+  mapM_ (\p -> cachedResponse 2004 ns2
+                 (req ("/torbulkexitlist?ip=1.2.3.5&port=" ++ show p))
+                 (answer "x"))
+        [1 .. bulkCacheSize + 10]
+  p2 <- cachedResponse 2005 ns2 bulk (answer "plain again")
+  ["plain", "plain"] @=? map (B.unpack . respBody) [p1, p2]
+  -- errors aren't kept
+  let badReq = req "/torbulkexitlist?ip=x"
+      bad body = (answer body) { respStatus = 400 }
+  e1 <- cachedResponse 2006 ns2 badReq (bad "bad")
+  e2 <- cachedResponse 2007 ns2 badReq (bad "still bad")
+  ["bad", "still bad"] @=? map (B.unpack . respBody) [e1, e2]
 
 -- | One client can't take all the handlers, and must send its request
 -- promptly.

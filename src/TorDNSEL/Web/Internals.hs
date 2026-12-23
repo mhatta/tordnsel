@@ -76,6 +76,7 @@ module TorDNSEL.Web.Internals (
   ) where
 
 import Prelude hiding (log)
+import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Concurrent.QSem (QSem, newQSem, waitQSem, signalQSem)
 import qualified Control.Exception as E
 import Control.Monad (when, forever, unless, join)
@@ -83,10 +84,12 @@ import Control.Monad.Fix (fix)
 import qualified Data.ByteString.Char8 as B
 import Data.ByteString (ByteString)
 import Data.Char (chr, digitToInt, isHexDigit, toLower, toUpper, isDigit)
+import qualified Data.List as L
 import qualified Data.Map as M
 import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
 import qualified Data.Set as S
 import Data.Time.Clock.POSIX (POSIXTime, getPOSIXTime)
+import Data.Ord (comparing)
 import Data.IORef (IORef, newIORef, readIORef, atomicModifyIORef')
 import System.IO.Unsafe (unsafePerformIO)
 import System.Mem.StableName (StableName, makeStableName)
@@ -353,9 +356,10 @@ cacheable req =
 bulkCacheTTL :: POSIXTime
 bulkCacheTTL = 60
 
--- | The most answers we keep. @\/torbulkexitlist?ip=...&port=...@ makes one
--- per destination, so without a bound a client asking about ever new
--- destinations would fill memory.
+-- | The most answers we keep to requests with parameters.
+-- @\/torbulkexitlist?ip=...&port=...@ makes one per destination, so without
+-- a bound a client asking about ever new destinations would fill memory.
+-- (There are only a few without parameters, and we always keep those.)
 bulkCacheSize :: Int
 bulkCacheSize = 256
 
@@ -371,30 +375,48 @@ bulkCache
 {-# NOINLINE bulkCache #-}
 bulkCache = unsafePerformIO $ newIORef M.empty
 
+-- | Held while working out an answer to keep. A client can always ask for
+-- one we don't have (a new destination each time), so the cache alone
+-- doesn't bound the work; this keeps it to one core, and leaves the others
+-- to DNS queries.
+bulkLock :: MVar ()
+{-# NOINLINE bulkLock #-}
+bulkLock = unsafePerformIO $ newMVar ()
+
 -- | Answer a 'cacheable' request: from 'bulkCache' if it holds an answer
 -- worked out from this network state less than 'bulkCacheTTL' ago, or else
--- with the given answer, which we keep.
+-- with the given answer, which we keep if it's a success. Answers are worked
+-- out one at a time.
 cachedResponse :: POSIXTime -> NetworkState -> Request -> Response
                -> IO Response
 cachedResponse now ns req answer = do
   name <- makeStableName $! ns
-  cache <- readIORef bulkCache
-  let isHead = reqMethod req == B.pack "HEAD"
-      key = cacheKey req
+  let key = cacheKey req
       fresh (name', made, _) = name' == name && now - made < bulkCacheTTL &&
                                now >= made
-  case M.lookup key cache of
-    Just e@(_, _, resp) | fresh e -> return resp { respHead = isHead }
-    _ -> do
-      let resp = answer { respHead = False }
-      _ <- E.evaluate (respBody resp)
-      atomicModifyIORef' bulkCache $ \c ->
-        let c' = M.filter fresh c
-            -- Still full of fresh answers: drop one to make room.
-            c'' | M.size c' >= bulkCacheSize = M.deleteMin c'
-                | otherwise                  = c'
-        in (M.insert key (name, now, resp) c'', ())
-      return resp { respHead = isHead }
+      kept = do
+        cache <- readIORef bulkCache
+        return $ case M.lookup key cache of
+          Just e@(_, _, resp) | fresh e -> Just resp
+          _                             -> Nothing
+      -- Make room for one more answer to a request with parameters, by
+      -- dropping the oldest.
+      evict c
+        | null (reqQuery req) || M.size withParams < bulkCacheSize = c
+        | otherwise = M.delete (fst (L.minimumBy (comparing age) (M.toList withParams))) c
+        where withParams = M.filterWithKey (\(_, q) _ -> not (null q)) c
+              age (_, (_, made, _)) = made
+      workOut = do
+        let resp = answer { respHead = False }
+        _ <- E.evaluate (respBody resp)
+        when (respStatus resp == 200) $
+          atomicModifyIORef' bulkCache $ \c ->
+            (M.insert key (name, now, resp) . evict $ M.filter fresh c, ())
+        return resp
+      -- Another request may have worked it out while we waited.
+      waitTurn = withMVar bulkLock $ \_ -> maybe workOut return =<< kept
+  resp <- maybe waitTurn return =<< kept
+  return resp { respHead = reqMethod req == B.pack "HEAD" }
 
 -- | Answer a request for @\/metrics@: Prometheus metrics, for the clients in
 -- 'webMetricsAllowFrom' (judged by 'clientAddress', so a trusted reverse
