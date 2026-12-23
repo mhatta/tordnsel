@@ -54,6 +54,14 @@ module TorDNSEL.ExitList (
   , listedRoutersExitingFrom
   , maxRouterAge
   , anyDestination
+
+  -- * IPv6
+  , Destination6(..)
+  , descriptorAcceptsDestination6
+  , listedRoutersExitingFrom6
+  , isExitTo6
+  , exitFingerprints6
+  , exitAddressesTo6
   ) where
 
 import Control.Monad (when, unless)
@@ -68,7 +76,7 @@ import Data.Maybe (fromMaybe, mapMaybe)
 import qualified Data.Set as S
 import Data.Time.Clock.POSIX (POSIXTime)
 import Data.Word (Word32)
-import Network.Socket (HostAddress)
+import Network.Socket (HostAddress, HostAddress6)
 
 import TorDNSEL.Directory
 import TorDNSEL.Directory.Internals
@@ -305,4 +313,55 @@ exitAddressesTo now s dest =
   where
     ok rid = case listedDescriptor now s =<< rid `M.lookup` nsRouters s of
       Just d -> descriptorAcceptsDestination dest d
+      Nothing -> False
+
+--------------------------------------------------------------------------------
+-- IPv6
+
+-- | A destination for a connection from an IPv6 address, which can only be
+-- an IPv6 address. Descriptors summarise their IPv6 exit policies by port
+-- (@ipv6-policy@), so only the port matters.
+data Destination6
+  = DestPort6 !Port -- ^ A port on some IPv6 address.
+  | DestAny6        -- ^ Any IPv6 address and port.
+  deriving (Eq, Show)
+
+-- | Does the router's IPv6 exit policy summary accept the destination?
+descriptorAcceptsDestination6 :: Destination6 -> Descriptor -> Bool
+descriptorAcceptsDestination6 DestAny6 d = descExits6 d
+descriptorAcceptsDestination6 (DestPort6 p) d =
+  descExits6 d && portPolicyAccepts (descIPv6Policy d) p
+
+-- | The descriptors of the routers we'd list now ('listedDescriptor') that
+-- advertise the IPv6 address.
+listedRoutersExitingFrom6
+  :: POSIXTime -> NetworkState -> HostAddress6 -> [Descriptor]
+listedRoutersExitingFrom6 now s addr =
+  maybe [] (mapMaybe listed . S.elems) (addr `M.lookup` nsAddrs6 s)
+  where listed rid = listedDescriptor now s =<< rid `M.lookup` nsRouters s
+
+-- | Is there a running Tor exit at the IPv6 address whose IPv6 exit policy
+-- permits connections to the destination? Only the address in a relay's
+-- descriptor counts (exit tests are made over IPv4); a relay's exit
+-- traffic leaves from it unless the relay is set up otherwise.
+isExitTo6 :: POSIXTime -> NetworkState -> HostAddress6 -> Destination6 -> Bool
+isExitTo6 now s addr dest =
+  any (descriptorAcceptsDestination6 dest) (listedRoutersExitingFrom6 now s addr)
+
+-- | The identities of the running Tor exits at the IPv6 address whose IPv6
+-- exit policy permits connections to the destination.
+exitFingerprints6
+  :: POSIXTime -> NetworkState -> HostAddress6 -> Destination6 -> [RouterID]
+exitFingerprints6 now s addr dest =
+  [ descRouterID d | d <- listedRoutersExitingFrom6 now s addr
+                   , descriptorAcceptsDestination6 dest d ]
+
+-- | All IPv6 addresses of running Tor exits whose IPv6 exit policy permits
+-- connections to the destination, in ascending order.
+exitAddressesTo6 :: POSIXTime -> NetworkState -> Destination6 -> [HostAddress6]
+exitAddressesTo6 now s dest =
+  [ addr | (addr, rids) <- M.toAscList (nsAddrs6 s), any ok (S.elems rids) ]
+  where
+    ok rid = case listedDescriptor now s =<< rid `M.lookup` nsRouters s of
+      Just d -> descriptorAcceptsDestination6 dest d
       Nothing -> False

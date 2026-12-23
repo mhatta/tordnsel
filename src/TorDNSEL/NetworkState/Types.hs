@@ -17,7 +17,7 @@ import Data.Map (Map)
 import qualified Data.Map as M
 import Data.Time (UTCTime)
 import Data.Set (Set)
-import Network.Socket (HostAddress)
+import Network.Socket (HostAddress, HostAddress6)
 
 import TorDNSEL.Directory
 
@@ -49,8 +49,12 @@ data NetworkState = NetworkState
     -- ('rtrIsRunning'), as well as having a recent descriptor? (The
     -- @RequireRunningFlag@ option, kept here so that answering a query
     -- needs only the network state.)
-    nsRequireRunning :: !Bool }
+    nsRequireRunning :: !Bool,
+    -- | A map from IPv6 address to the routers accepting connections there
+    -- (their descriptors' @or-address@ lines). Whether they exit to IPv6 is
+    -- for the descriptor to say ('descExits6').
+    nsAddrs6 :: !(Map HostAddress6 (Set RouterID)) }
 
 -- | The empty network state.
 emptyNetworkState :: NetworkState
-emptyNetworkState = NetworkState M.empty M.empty False
+emptyNetworkState = NetworkState M.empty M.empty False M.empty

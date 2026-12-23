@@ -729,7 +729,7 @@ terminateExitTests testState = do
 -- | Merge a list of exit addresses from the store with the network state.
 mergeExitAddrsWithNetState :: [ExitAddress] -> NetworkState -> NetworkState
 mergeExitAddrsWithNetState = flip $ L.foldl' mergeAddr where
-  mergeAddr ns@(NetworkState addrs rtrs _) (ExitAddress rid pub status exits) =
+  mergeAddr ns@(NetworkState addrs rtrs _ _) (ExitAddress rid pub status exits) =
     ns { nsAddrs = addrs', nsRouters = M.insert rid router' rtrs }
     where
       old = M.lookup rid rtrs
@@ -820,6 +820,22 @@ newDescriptor now s !newD
   -- the newest, keep the router's real descriptors out. Tor shouldn't hand
   -- us one, but we don't depend on it.
   | publishedTooFarAhead now newD = s
+  -- the descriptor we already have is newer than this one
+  | Just oldD <- oldDesc, descPublished oldD > descPublished newD = s
+  | otherwise = s4 { nsAddrs6 = insertAddrs6 newD .
+                                maybe id deleteAddrs6 oldDesc $ nsAddrs6 s }
+  where
+    s4 = newDescriptor4 now s newD
+    rid = descRouterID newD
+    oldDesc = rtrDescriptor =<< M.lookup rid (nsRouters s)
+    insertAddrs6 d m =
+      L.foldl' (\m' a -> insertAddress a rid m') m (descOrAddrs6 d)
+    deleteAddrs6 d m =
+      L.foldl' (\m' a -> deleteAddress a rid m') m (descOrAddrs6 d)
+
+-- | 'newDescriptor' for everything but the IPv6 addresses.
+newDescriptor4 :: UTCTime -> NetworkState -> Descriptor -> NetworkState
+newDescriptor4 now s !newD
   -- we know about this router already, but we might not have its descriptor
   | Just router <- M.lookup rid (nsRouters s)
   = case rtrDescriptor router of
@@ -889,8 +905,13 @@ newRouterStatus now s rs =
 -- | Discard routers whose last status update was received more than
 -- @maxRouterAge@ seconds ago and exit test results older than @maxExitTestAge@.
 expireOldInfo :: UTCTime -> NetworkState -> NetworkState
-expireOldInfo now s = s { nsAddrs = addrs'', nsRouters = routers'' }
+expireOldInfo now s =
+  s { nsAddrs = addrs'', nsRouters = routers'', nsAddrs6 = addrs6' }
   where
+    addrs6' = L.foldl' deleteAddrs6 (nsAddrs6 s) (M.toList oldRouters)
+    deleteAddrs6 m (rid, r) =
+      L.foldl' (\m' a -> deleteAddress a rid m') m
+             (maybe [] descOrAddrs6 (rtrDescriptor r))
     (addrs'',routers'') = M.mapAccumWithKey updateTests addrs' routers'
     updateTests addrs rid r@(Router d (Just test) _ _)
       | M.null oldExits    = (addrs, r)
@@ -945,14 +966,14 @@ testedAddresses ns = sum [ M.size (tstAddresses t)
                          , Just t <- [rtrTestResults r] ]
 
 -- | Add a new router associated with an address to the address map.
-insertAddress :: HostAddress -> RouterID -> Map HostAddress (Set RouterID)
-              -> Map HostAddress (Set RouterID)
+insertAddress :: Ord a => a -> RouterID -> Map a (Set RouterID)
+              -> Map a (Set RouterID)
 insertAddress addr !rid =
   alter' (Just . maybe (S.singleton rid) (S.insert rid)) addr
 
 -- | Remove a router associated with an address from the address map.
-deleteAddress :: HostAddress -> RouterID -> Map HostAddress (Set RouterID)
-              -> Map HostAddress (Set RouterID)
+deleteAddress :: Ord a => a -> RouterID -> Map a (Set RouterID)
+              -> Map a (Set RouterID)
 deleteAddress addr rid = update' deleteRouterID addr
   where
     deleteRouterID set

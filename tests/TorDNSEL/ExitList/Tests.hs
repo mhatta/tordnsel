@@ -25,7 +25,7 @@ import TorDNSEL.Document
 import TorDNSEL.ExitList
 import TorDNSEL.NetworkState.Internals
   ( maxRoutersPerTestedAddress, roomAtAddress, forgetTestedAddresses
-  , newDescriptor )
+  , newDescriptor, expireOldInfo )
 import TorDNSEL.NetworkState.Types
 import TorDNSEL.Fixtures (networkState, now, ridA)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
@@ -34,7 +34,43 @@ import TorDNSEL.Util
 tests :: Test
 tests = TestList [ patterns, namedLists, someAccepted, boundedWork, listHits
                  , routersPerAddress, forgettingAddresses, runningFlag
-                 , futureDescriptors ]
+                 , futureDescriptors, ipv6Exits ]
+
+-- | Relays advertising an IPv6 address and accepting IPv6 connections are
+-- listed at that address, for the ports their summary accepts.
+ipv6Exits :: Test
+ipv6Exits = TestCase $ do
+  let utcNow = posixSecondsToUTCTime now
+      ridD = RtrId (B.replicate 20 'd')
+      ridE = RtrId (B.replicate 20 'e')
+      a6 = (0x20010db8, 0, 0, 0x60)
+      b6 = (0x20010db8, 0, 0, 0x61)
+      c6 = (0x20010db8, 0, 0, 0x62)
+      v4policy = [Rule Accept 0 0 0 65535]
+      exit6 = withIPv6 [a6] (PortPolicy Accept [(Port 443, Port 443)])
+                (mkDescriptor (ip "10.0.0.60") (now - 3600) ridD v4policy)
+      -- advertises an IPv6 address but has no ipv6-policy: no IPv6 exit
+      noExit6 = withIPv6 [b6] rejectAllPorts
+                  (mkDescriptor (ip "10.0.0.61") (now - 3600) ridE v4policy)
+      s1 = foldl (newDescriptor utcNow) networkState [exit6, noExit6]
+  True  @=? isExitTo6 now s1 a6 (DestPort6 (Port 443))
+  False @=? isExitTo6 now s1 a6 (DestPort6 (Port 80))
+  True  @=? isExitTo6 now s1 a6 DestAny6
+  False @=? isExitTo6 now s1 b6 DestAny6
+  [ridD] @=? exitFingerprints6 now s1 a6 DestAny6
+  [a6] @=? exitAddressesTo6 now s1 DestAny6
+  [] @=? exitAddressesTo6 now s1 (DestPort6 (Port 25))
+  -- a newer descriptor with another IPv6 address replaces the old one
+  let moved = exit6 { descPublished = now - 60, descOrAddrs6 = [c6] }
+      s2 = newDescriptor utcNow s1 moved
+  ([c6], False) @=? (exitAddressesTo6 now s2 DestAny6,
+                     M.member a6 (nsAddrs6 s2))
+  -- an older one doesn't
+  let older = exit6 { descPublished = now - 7200 }
+  [a6] @=? exitAddressesTo6 now (newDescriptor utcNow s1 older) DestAny6
+  -- routers that have been gone for a day are forgotten, addresses and all
+  let later = posixSecondsToUTCTime (now + 2 * 86400)
+  False @=? M.member c6 (nsAddrs6 (expireOldInfo later s2))
 
 -- | A descriptor published more than a day ahead of our clock is ignored: it
 -- would otherwise count as running forever, and keep newer real ones out.

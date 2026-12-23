@@ -35,6 +35,10 @@ module TorDNSEL.Directory (
   -- * Exit policies
   , ExitPolicy
   , exitPolicyAccepts
+
+  -- * IPv6 exit policy summaries
+  , PortPolicy
+  , portPolicyAccepts
   ) where
 
 import TorDNSEL.Directory.Internals

@@ -37,7 +37,8 @@ networkState = NetworkState
                      (M.singleton (ip "10.0.0.99") (utc $ now - 600)) })
       , (ridB, router $ mkDescriptor (ip "10.0.0.12") (now - 3 * 86400) ridB policyA)
       , (ridC, router $ mkDescriptor (ip "10.0.0.13") (now - 3600) ridC policyC) ]
-  , nsRequireRunning = False }
+  , nsRequireRunning = False
+  , nsAddrs6 = M.empty }
   where
     router d = Router (Just d) Nothing True (utc now)
     utc = posixSecondsToUTCTime
