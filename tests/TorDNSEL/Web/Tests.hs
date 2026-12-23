@@ -197,8 +197,16 @@ requests = TestList . map TestCase $
   , Nothing @=? parseRequest "garbage"
   -- address patterns, as for HTTPTrustedProxy
   , Just [ Net4 (ip "127.0.0.1") 0xffffffff, Net4 (ip "10.1.0.0") 0xffff0000
-         , Addr6 (0, 0, 0, 1) ]
+         , Net6 (0, 0, 0, 1) 128 ]
       @=? hush (parseAddressPatterns "127.0.0.1, 10.1.2.3/16 ::1")
+  , Just [Net6 (0x20010db8, 0x00120000, 0, 0) 48]
+      @=? hush (parseAddressPatterns "2001:db8:12:3456::1/48")
+  , Nothing @=? hush (parseAddressPatterns "2001:db8::/129")
+  , True @=? matchesAny [net6 (0x20010db8, 0, 0, 0) 32]
+                        (Host6 (0x20010db8, 0xffff, 1, 2))
+  , False @=? matchesAny [net6 (0x20010db8, 0, 0, 0) 32]
+                         (Host6 (0x20010db9, 0, 0, 1))
+  , True @=? matchesAny [net6 (0, 0, 0, 0) 0] (Host6 (1, 2, 3, 4))
   , Nothing @=? hush (parseAddressPatterns "10.0.0.0/33")
   , Nothing @=? hush (parseAddressPatterns "example.com")
   , Just "a+b c" @=? urlDecode False "a+b%20c"

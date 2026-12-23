@@ -96,7 +96,8 @@ import System.Timeout (timeout)
 
 import TorDNSEL.Control.Concurrent.Link
 import TorDNSEL.Control.Concurrent.Util
-import TorDNSEL.AddressPattern (AddressPattern, HostAddressAny(..), matchesAny)
+import TorDNSEL.AddressPattern
+  (AddressPattern, HostAddressAny(..), matchesAny, isIPv6Pattern)
 import TorDNSEL.Directory
 import TorDNSEL.ExitList (NamedLists, withListHits)
 import TorDNSEL.ExitTest.Initiator
@@ -408,6 +409,7 @@ handleMessage net conf (Reconfigure reconf signal)
                 (storageManager testState)
           | otherwise -> terminateExitTests testState
       when (nsmcfExitTestIgnore conf /= nsmcfExitTestIgnore newConf) $ do
+        warnIPv6Ignores newConf
         ns <- gets networkState
         let ns' = forgetTestedAddresses (ignoredAddress newConf) ns
         when (testedAddresses ns' /= testedAddresses ns) $ do
@@ -680,6 +682,7 @@ initializeExitTests
 initializeExitTests net nsmConf conf = do
   let stateDir = nsmcfStateDir nsmConf
   log Info "Initializing exit tests."
+  warnIPv6Ignores nsmConf
   storage <- liftIO . startStorageManager $ StorageConfig stateDir
   exitAddrs <- liftIO $ readExitAddressesFromStorage storage
   now <- liftIO getCurrentTime
@@ -695,6 +698,15 @@ initializeExitTests net nsmConf conf = do
   let newTestState = ExitTestState storage testServer testInitiator M.empty
   modify' $ \s -> s { exitTestState = Just $! newTestState }
   return testInitiator
+
+-- | Exit tests are made over IPv4 only, so IPv6 networks in
+-- ExitTestIgnoreAddress have no effect yet. Say so rather than let the
+-- operator believe otherwise.
+warnIPv6Ignores :: NetworkStateManagerConfig -> StateT ManagerState IO ()
+warnIPv6Ignores conf =
+  when (any isIPv6Pattern (nsmcfExitTestIgnore conf)) $
+    log Warn "ExitTestIgnoreAddress gives IPv6 addresses, but exit tests are \
+             \made over IPv4 only; they have no effect."
 
 -- | Terminate all the threads enabling and supporting exit tests.
 terminateExitTests :: ExitTestState -> StateT ManagerState IO ()

@@ -269,7 +269,7 @@ malformed option is answered with FORMERR. (Default: True)
 .TP
 \fBHTTPMetricsAllowFrom \fR\fIADDRESS\fR[\fB/\fR\fIBITS\fR] ...\fP
 Serve Prometheus metrics at /metrics on the HTTP interface to clients at these
-IPv4 addresses or networks, or IPv6 addresses (behind a trusted proxy, the
+IPv4 or IPv6 addresses or networks (behind a trusted proxy, the
 client is the one in X-Forwarded-For). Others get "404 Not Found". The metrics
 are the counters of the statistics socket, plus the number of known, running
 and exit relays, of exit addresses listed and of addresses found by exit tests,
@@ -279,7 +279,7 @@ May be given more than once. (Default: none, no metrics)
 .TP
 \fBHTTPTrustedProxy \fR\fIADDRESS\fR[\fB/\fR\fIBITS\fR] ...\fP
 Reverse proxies in front of the HTTP interface: for requests from these IPv4
-addresses or networks, or IPv6 addresses, the client is taken from the
+or IPv6 addresses or networks, the client is taken from the
 X-Forwarded-For header, read from the right and skipping these proxies. This
 affects /api/ip and /api/v1/me, and the proxies are exempt from the limit on
 connections per client. Without it the header is ignored. May be given more
@@ -338,8 +338,9 @@ networks, and forget such results already kept (on reconfiguration, too). An
 exit can answer a test from any address it can make connections from, so this
 is how to keep addresses that many people share, such as an ISP's carrier-grade
 NAT or a known open proxy, out of the list. A relay is still listed at the
-address it advertises in its descriptor. May be given more than once.
-(Default: none)
+address it advertises in its descriptor. Exit tests are made over IPv4 only,
+so IPv6 networks are accepted but have no effect yet (with a warning). May be
+given more than once. (Default: none)
 
 .SH SIGNALS
 \fBtordnsel\fR catches the following signals:
