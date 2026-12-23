@@ -1,3 +1,45 @@
+0.5.1 - 2026-12-23
+  o Security (from an audit of 0.5.0):
+    - Web interface: /torbulkexitlist?ip=...&port=... walked every relay
+      for every request, about 2 ms on a network of 9,000 relays, so a
+      few hundred requests a second from a handful of client networks
+      could take every core and slow DNS answers too. Its answers are now
+      kept like those without parameters: for up to 60 seconds while the
+      network state stays the same, one per query, at most 256.
+    - Web interface and DNS over TCP: connections were limited to 8 per
+      client network, a /24 for IPv4 and a /56 for IPv6, so anyone with
+      an IPv6 /48 (a common allocation, even for homes) could take all
+      128 with 16 /56s. A client is now counted in nested networks, and
+      a connection is refused when any of them is full: 8 per /24 and 32
+      per /16 for IPv4; 8 per /56, 16 per /48 and 32 per /32 for IPv6.
+      The web server also gives a handler 5 seconds in all, rather than
+      10, while more than half of them are busy.
+
+  o Robustness:
+    - DNS over UDP: the rate limit is applied as datagrams arrive, before
+      they're queued, so that a flood from one network can't fill the
+      queue and get other clients' queries dropped.
+    - DNS over TCP: connections are counted across reconfiguration (the
+      limits could be exceeded right after one), and connections still
+      open when the config changes are closed rather than left answering
+      from the old one.
+    - A descriptor published more than a day ahead of our clock is
+      ignored, with a warning: it would count as running forever, and
+      keep the relay's later descriptors out.
+    - An IPv4-mapped IPv6 client address counts as IPv4 for the DNS rate
+      limit (listeners are IPv6-only, so this doesn't arise today).
+    - A test of lowering the exit test server's concurrent client limit,
+      which relies on undocumented behaviour of base's QSemN.
+
+  o Other:
+    - The sample config documents ExitTestIgnoreAddress and
+      RequireRunningFlag.
+
+  o Upgrading:
+    - No configuration changes are needed. Clients sharing a large
+      network (an IPv4 /16 behind one reverse proxy you don't trust, say)
+      may now be limited sooner; trust the proxy with HTTPTrustedProxy.
+
 0.5.0 - 2026-12-09
   o New:
     - ExitTestIgnoreAddress ADDRESS[/BITS] (any number of times): ignore

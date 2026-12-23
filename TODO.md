@@ -59,6 +59,13 @@ See [ChangeLog](ChangeLog).
 - [x] optionally list only relays the consensus says are running
   (`RequireRunningFlag`)
 
+## Done in 0.5.1
+
+- [x] fixes from an audit of 0.5.0: keep answers to `/torbulkexitlist` with
+  parameters; limit connections per network at several prefix lengths;
+  rate-limit UDP before queueing; count TCP connections across
+  reconfiguration; ignore descriptors from the future
+
 ## Still to do
 
 - [ ] IPv6

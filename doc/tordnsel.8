@@ -1,4 +1,4 @@
-.TH TORDNSEL 8 "9 December 2026" "TORDNSEL 0.5.0"
+.TH TORDNSEL 8 "23 December 2026" "TORDNSEL 0.5.1"
 
 .SH NAME
 tordnsel \- an active-testing, DNS-based list of Tor exit IP addresses
@@ -68,7 +68,8 @@ Other answers are cached for 30 minutes. EDNS(0) is supported. Queries are
 answered over UDP and TCP (RFC 7766); UDP responses too large for the client
 are truncated (TC bit set) so that it retries over TCP. Up to 128 TCP
 connections are served at a time, at most 8 from one client network (an IPv4
-/24 or an IPv6 /56). A connection is closed after 100 queries, or after 10
+/24 or an IPv6 /56), 16 from an IPv6 /48 and 32 from an IPv4 /16 or an IPv6
+/32. A connection is closed after 100 queries, or after 10
 seconds without a query (2 seconds when more than half of the connections are
 in use).
 
@@ -103,9 +104,13 @@ by default), or of all exits, one per line.
 The results of active exit tests.
 .PP
 Up to 128 requests are served at a time, at most 8 from one client network
-(a /24 for IPv4, a /56 for IPv6).
+(a /24 for IPv4, a /56 for IPv6), 16 from an IPv6 /48 and 32 from an IPv4 /16
+or an IPv6 /32.
 A client must send its request within 3 seconds (1 second when more than half
-the handlers are busy), and the whole exchange must end within 10 seconds. If you serve the public, a reverse proxy in front
+the handlers are busy), and the whole exchange must end within 10 seconds (5
+seconds when more than half are busy). Answers to \fB/torbulkexitlist\fR and
+\fB/exit-addresses\fR are kept for up to 60 seconds while the network state
+stays the same. If you serve the public, a reverse proxy in front
 copes better with slow and abusive clients.
 
 .SH TOR CONFIGURATION
