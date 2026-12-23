@@ -24,7 +24,8 @@ import TorDNSEL.Directory.Internals
 import TorDNSEL.Document
 import TorDNSEL.ExitList
 import TorDNSEL.NetworkState.Internals
-  (maxRoutersPerTestedAddress, roomAtAddress, forgetTestedAddresses)
+  ( maxRoutersPerTestedAddress, roomAtAddress, forgetTestedAddresses
+  , newDescriptor )
 import TorDNSEL.NetworkState.Types
 import TorDNSEL.Fixtures (networkState, now, ridA)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
@@ -32,7 +33,22 @@ import TorDNSEL.Util
 
 tests :: Test
 tests = TestList [ patterns, namedLists, someAccepted, boundedWork, listHits
-                 , routersPerAddress, forgettingAddresses, runningFlag ]
+                 , routersPerAddress, forgettingAddresses, runningFlag
+                 , futureDescriptors ]
+
+-- | A descriptor published more than a day ahead of our clock is ignored: it
+-- would otherwise count as running forever, and keep newer real ones out.
+futureDescriptors :: Test
+futureDescriptors = TestCase $ do
+  let utcNow = posixSecondsToUTCTime now
+      policy = [Rule Accept 0 0 0 65535]
+      future = mkDescriptor (ip "10.0.0.50") (now + 3 * 86400) ridA policy
+      soon   = mkDescriptor (ip "10.0.0.51") (now + 600) ridA policy
+      s1 = newDescriptor utcNow networkState future
+      s2 = newDescriptor utcNow networkState soon
+  -- the future one changes nothing; one a few minutes ahead is taken
+  False @=? M.member (ip "10.0.0.50") (nsAddrs s1)
+  True  @=? M.member (ip "10.0.0.51") (nsAddrs s2)
 
 patterns :: Test
 patterns = TestList . map TestCase $

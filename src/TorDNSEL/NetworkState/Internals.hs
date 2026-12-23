@@ -57,6 +57,8 @@ module TorDNSEL.NetworkState.Internals (
   , roomAtAddress
   , keepLatestAddresses
   , newDescriptor
+  , publishedTooFarAhead
+  , maxDescriptorSkew
   , newRouterStatus
   , newConsensus
   , expireOldInfo
@@ -86,6 +88,7 @@ import Data.Map (Map)
 import qualified Data.Set as S
 import Data.Set (Set)
 import Data.Time (UTCTime, getCurrentTime, diffUTCTime)
+import Data.Time.Clock.POSIX (POSIXTime, utcTimeToPOSIXSeconds)
 import Network.Socket (HostAddress, SockAddr, Socket, socketToHandle)
 import System.IO (Handle, IOMode(ReadWriteMode))
 import System.IO.Unsafe (unsafePerformIO)
@@ -253,9 +256,13 @@ handleMessage _net conf (NewDescriptors ds0) = do
   -- Work out the answers to list queries here, once per descriptor, rather
   -- than in the threads answering queries, every time.
   let ds = map (withListHits (nsmcfExitLists conf)) ds0
-  forM_ ds $ \d -> when (descPolicyTooComplex d) $
-    log Warn "The exit policy of router " (descRouterID d) " is too complex \
-             \to evaluate exactly; counting it as an exit."
+  forM_ ds $ \d -> do
+    when (descPolicyTooComplex d) $
+      log Warn "The exit policy of router " (descRouterID d) " is too complex \
+               \to evaluate exactly; counting it as an exit."
+    when (publishedTooFarAhead now d) $
+      log Warn "Ignoring a descriptor for router " (descRouterID d)
+               " published more than a day in the future."
   networkState' <- gets $ \s -> L.foldl' (newDescriptor now) (networkState s) ds
   modifyNetworkState networkState'
   mbTestState <- gets exitTestState
@@ -797,6 +804,10 @@ newExitAddress tested published r rid addr s
 -- | Update the network state with a new router descriptor.
 newDescriptor :: UTCTime -> NetworkState -> Descriptor -> NetworkState
 newDescriptor now s !newD
+  -- A descriptor from the future would count as running forever, and, being
+  -- the newest, keep the router's real descriptors out. Tor shouldn't hand
+  -- us one, but we don't depend on it.
+  | publishedTooFarAhead now newD = s
   -- we know about this router already, but we might not have its descriptor
   | Just router <- M.lookup rid (nsRouters s)
   = case rtrDescriptor router of
@@ -832,6 +843,16 @@ newDescriptor now s !newD
     insertAddr d = insertAddress (descListenAddr d) rid
     deleteAddr d = deleteAddress (descListenAddr d) rid
     rid = descRouterID newD
+
+-- | How far ahead of our clock, in seconds, a descriptor's published time may
+-- be (clocks differ).
+maxDescriptorSkew :: POSIXTime
+maxDescriptorSkew = 24 * 60 * 60
+
+-- | Was the descriptor published more than 'maxDescriptorSkew' from now?
+publishedTooFarAhead :: UTCTime -> Descriptor -> Bool
+publishedTooFarAhead now d =
+  descPublished d > utcTimeToPOSIXSeconds now + maxDescriptorSkew
 
 -- | Update the network state with a complete consensus: every listed router is
 -- refreshed and routers absent from it are no longer considered running.
