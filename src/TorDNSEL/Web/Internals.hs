@@ -421,11 +421,14 @@ bulkCacheTTL = 60
 bulkCacheSize :: Int
 bulkCacheSize = 256
 
--- | The key we keep an answer under: the path and the query parameters. Ones
--- we don't know don't change the answer, so they're no way around the cache.
+-- | The key we keep an answer under: the path, and the query parameters the
+-- answer depends on, in a fixed order. Others, and repeated ones, are no way
+-- around the cache, nor a way to have many copies of one answer kept.
 cacheKey :: Request -> (ByteString, [(ByteString, ByteString)])
-cacheKey req = (reqPath req, filter ((`elem` known) . fst) (reqQuery req))
-  where known = map B.pack ["ip", "port", "family"]
+cacheKey req = (reqPath req, [ (k, v) | k <- map B.pack relevant
+                                      , Just v <- [lookup k (reqQuery req)] ])
+  where relevant | reqPath req == B.pack "/exit-addresses" = ["family"]
+                 | otherwise = ["ip", "port", "family"]
 
 -- | The answers we keep, by 'cacheKey': the network state each was worked
 -- out from, when, and the answer (to @GET@).

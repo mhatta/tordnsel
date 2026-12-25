@@ -166,6 +166,17 @@ bulkCaching = do
         [1 .. bulkCacheSize + 10]
   p2 <- cachedResponse 2005 ns2 bulk (answer "plain again")
   ["plain", "plain"] @=? map (B.unpack . respBody) [p1, p2]
+  -- parameters that don't change the answer don't make it another one
+  s1 <- cachedResponse 2005 ns2 (req "/exit-addresses?family=6") (answer "exits")
+  s2 <- mapM (\p -> cachedResponse 2005 ns2 (req p) (answer "again"))
+          [ "/exit-addresses?port=1&family=6", "/exit-addresses?family=6&ip=1.2.3.4"
+          , "/exit-addresses?x=y&family=6&family=4" ]
+  replicate 4 "exits" @=? map (B.unpack . respBody) (s1 : s2)
+  s3 <- cachedResponse 2005 ns2 (req "/torbulkexitlist?port=81&ip=1.2.3.4&port=2")
+                       (answer "x")
+  s4 <- cachedResponse 2005 ns2 (req "/torbulkexitlist?ip=1.2.3.4&port=81&x=1")
+                       (answer "y")
+  ["x", "x"] @=? map (B.unpack . respBody) [s3, s4]
   -- errors aren't kept
   let badReq = req "/torbulkexitlist?ip=x"
       bad body = (answer body) { respStatus = 400 }
