@@ -22,14 +22,14 @@ import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.List as L
 import qualified Data.Bits as Bits
-import Data.Word (Word8)
 import Network.Socket (SockAddr(..))
 import Test.HUnit (Test(..), assertFailure)
 import Test.QuickCheck
 
 import TorDNSEL.DNS.Internals
 import TorDNSEL.RateLimit (RateDecision(..), rateLimit, emptyRateLimiter)
-import TorDNSEL.Socks.Internals (Response(..), Result(..), decodeResponse)
+import TorDNSEL.Socks.Internals
+  (Result(Granted), decodeReplyHead, encodeRequest)
 import TorDNSEL.TorControl.Internals (parseAuthChallenge)
 import TorDNSEL.ExitTest.Request (getRequest)
 import TorDNSEL.Web.Internals (parseRequest)
@@ -51,7 +51,7 @@ tests = TestList
   , prop "re-encoding a decoded message loses nothing" reencode
   , prop "EDNS options: round trip, and total" ednsOptionsProp
   , prop "client subnet option: round trip, and total" clientSubnetProp
-  , prop "SOCKS responses: round trip, and total" socks
+  , prop "SOCKS replies: parsing is right, and total" socks
   , prop "AUTHCHALLENGE replies: parsing is total" authChallenge
   , prop "HTTP requests: parsing is total" httpRequests
   , prop "exit test requests: reading them doesn't crash" exitTestRequests
@@ -230,22 +230,26 @@ clientSubnetProp = valid .&&. total
 -- SOCKS and the control port
 
 socks :: Property
-socks = valid .&&. total
+socks = valid .&&. total .&&. request
   where
-    valid = forAll ((,,) <$> choose (90, 93) <*> arbitrary <*> arbitrary) $
-      \(code, addr, port) ->
-        let bs = B.pack ([0, code] ++ be16 port ++ be32 addr)
-        in fmap summary (decodeResponse bs)
-             === Just (code, addr, port)
-    total = forAll (B.pack <$> arbitrary) $ noException . decodeResponse
-    summary (Response res addr (Port port)) = (resultCode res, addr, port)
-    resultCode Granted           = 90
-    resultCode Failed            = 91
-    resultCode IdentdUnreachable = 92
-    resultCode IdentdMismatch    = 93 :: Word8
+    valid = forAll ((,) <$> arbitrary <*> elements [1, 3, 4]) $
+      \(code, addrType) -> forAll arbitrary $ \first ->
+        let reply = decodeReplyHead (B.pack [5, code, 0, addrType, first])
+            -- what's left of the address, and two bytes of port
+            left = case addrType of
+              1 -> 5
+              4 -> 17
+              _ -> fromIntegral first + 2
+        in (fmap snd reply === Just left) .&&.
+           (fmap ((== Granted) . fst) reply === Just (code == 0))
+    total = forAll (B.pack <$> arbitrary) $ noException . decodeReplyHead
+    request = forAll (choose (0, 300)) $ \n -> forAll arbitrary $ \p ->
+      let host = BC.replicate n 'x'
+      in encodeRequest host (Port p) ===
+           if n < 1 || n > 255 then Nothing
+           else Just $ B.concat [ B.pack [5, 1, 0, 3, fromIntegral n], host
+                                , B.pack (be16 p) ]
     be16 x = map fromIntegral [x `div` 256, x `mod` 256]
-    be32 x = map (\s -> fromIntegral (x `div` (2 ^ (s :: Int)) `mod` 256))
-                 [24, 16, 8, 0]
 
 authChallenge :: Property
 authChallenge = forAll text $ \t ->

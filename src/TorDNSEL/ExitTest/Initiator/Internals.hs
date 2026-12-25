@@ -372,7 +372,7 @@ forkTestClient conf rid published port =
           \exitHost ->
             timeout connectionTimeout .
               E.bracket connectToSocksServer hClose $ \handle ->
-                withSocksConnection handle (Addr exitHost) port $ do
+                withSocksConnection handle exitHost port $ do
                   B.hPut handle $ createRequest testHost port cookie
                   B.hGet handle 1024 -- ignore response
                   return ()

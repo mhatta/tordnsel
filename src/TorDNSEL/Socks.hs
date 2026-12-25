@@ -7,11 +7,7 @@
 -- Stability   : alpha
 -- Portability : non-portable (dynamic exceptions, newtype deriving)
 --
--- Making a TCP connection using the SOCKS4A protocol. Support for various
--- Tor extensions to SOCKS is sketched out.
---
--- See <https://spec.torproject.org/socks-extensions.html> for
--- details.
+-- Making a TCP connection to a host name using the SOCKS5 protocol.
 --
 -----------------------------------------------------------------------------
 
