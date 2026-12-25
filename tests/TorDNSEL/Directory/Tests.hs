@@ -122,8 +122,18 @@ statusLines = do
             . parseRouterStatus . parseDocument
       rid = either (error . ($ "")) id
               (decodeBase16RouterID "cb35ccc5fb63df0b41485d2e73da07c1c70470cc")
+      addr6 = either (const Nothing) rsORAddr6 . parseRouterStatus . parseDocument
   Right (rid, True) @=? parse full
   Right (rid, False) @=? parse micro
+  -- the IPv6 address, on an "a" line after the "r" line; IPv4 and malformed
+  -- ones don't count, and of several, the first does
+  Nothing @=? addr6 full
+  let a line = addr6 (take 1 full ++ line ++ drop 1 full)
+      v6 = Just (0x20010db8, 0, 0, 0x11)
+  v6 @=? a ["a [2001:db8::11]:5911"]
+  v6 @=? a ["a 192.0.2.1:9001", "a [2001:db8::11]:5911", "a [2001:db8::12]:1"]
+  Nothing @=? a ["a [2001:db8::zz]:5911"]
+  Nothing @=? a ["a 2001:db8::11"]
 
 -- | Policy syntax that Tor can emit and that we must not choke on.
 modernPolicies = do

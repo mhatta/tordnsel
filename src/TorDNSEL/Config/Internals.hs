@@ -124,6 +124,9 @@ data Config = Config
   , cfExitTestIgnoreAddresses :: [AddressPattern]
     -- | List only relays that the consensus says are running.
   , cfRequireRunningFlag  :: Bool
+    -- | List the IPv6 address in a relay's descriptor only if the consensus
+    -- lists it too.
+  , cfRequireConsensusIPv6 :: Bool
   } deriving Show
 
 -- | Exit test configuration options.
@@ -166,7 +169,8 @@ knownConfigItems
   , "DNSClientSubnet"
   , "HTTPMetricsAllowFrom"
   , "ExitTestIgnoreAddress"
-  , "RequireRunningFlag" ]
+  , "RequireRunningFlag"
+  , "RequireConsensusIPv6" ]
 
 -- | Config items that may be given more than once. Their values are joined
 -- with newlines.
@@ -210,7 +214,8 @@ makeConfig conf =
     "DNSClientSubnet" `app`
     "HTTPMetricsAllowFrom" `app`
     "ExitTestIgnoreAddress" `app`
-    "RequireRunningFlag"
+    "RequireRunningFlag" `app`
+    "RequireConsensusIPv6"
   where
     conf' = M.union conf . M.fromList . map (toItem *** toItem) $
       [ "DNSListenAddress"    ~> "127.0.0.1:53"
@@ -221,7 +226,8 @@ makeConfig conf =
       , "Log"                 ~> "notice stdout"
       , "DNSRateLimit"        ~> "100"
       , "DNSClientSubnet"     ~> "True"
-      , "RequireRunningFlag"  ~> "False" ]
+      , "RequireRunningFlag"  ~> "False"
+      , "RequireConsensusIPv6" ~> "False" ]
     (~>) = (,)
     f `app` addr = f `ap` parse (B.pack addr) conf'
     -- We listen for DNS and HTTP on IP addresses only: any number of them

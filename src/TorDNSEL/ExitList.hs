@@ -58,6 +58,8 @@ module TorDNSEL.ExitList (
   -- * IPv6
   , Destination6(..)
   , descriptorAcceptsDestination6
+  , Consensus6(..)
+  , consensus6
   , listedRoutersExitingFrom6
   , isExitTo6
   , exitFingerprints6
@@ -332,13 +334,44 @@ descriptorAcceptsDestination6 DestAny6 d = descExits6 d
 descriptorAcceptsDestination6 (DestPort6 p) d =
   descExits6 d && portPolicyAccepts (descIPv6Policy d) p
 
--- | The descriptors of the routers we'd list now ('listedDescriptor') that
+-- | How the IPv6 address in a router's descriptor compares with the one the
+-- consensus lists for it.
+data Consensus6
+  = SameAddress6  -- ^ The consensus lists the same address.
+  | OtherAddress6 -- ^ It lists another one.
+  | NoAddress6    -- ^ It lists none.
+  deriving (Eq, Show)
+
+-- | Compare the IPv6 address in a router's descriptor, if there is one, with
+-- the consensus.
+--
+-- A relay writes its descriptor itself, so the address there may be anyone's.
+-- The directory authorities that have IPv6 connectivity connect to it, though,
+-- and the consensus lists it only if enough of them could. A difference may
+-- also mean that the descriptor is newer than the consensus.
+consensus6 :: Router -> Maybe Consensus6
+consensus6 r = case descOrAddrs6 `fmap` rtrDescriptor r of
+  Just addrs@(_:_) -> Just $ case rtrConsensus6 r of
+    Just a | a `elem` addrs -> SameAddress6
+           | otherwise      -> OtherAddress6
+    Nothing                 -> NoAddress6
+  _ -> Nothing
+
+-- | The descriptor of a router we'd list now ('listedDescriptor') at one of
+-- its IPv6 addresses. With 'nsRequireConsensus6', the consensus has to list
+-- the address in the descriptor too.
+listedDescriptor6 :: POSIXTime -> NetworkState -> Router -> Maybe Descriptor
+listedDescriptor6 now s r
+  | nsRequireConsensus6 s, consensus6 r /= Just SameAddress6 = Nothing
+  | otherwise = listedDescriptor now s r
+
+-- | The descriptors of the routers we'd list now ('listedDescriptor6') that
 -- advertise the IPv6 address.
 listedRoutersExitingFrom6
   :: POSIXTime -> NetworkState -> HostAddress6 -> [Descriptor]
 listedRoutersExitingFrom6 now s addr =
   maybe [] (mapMaybe listed . S.elems) (addr `M.lookup` nsAddrs6 s)
-  where listed rid = listedDescriptor now s =<< rid `M.lookup` nsRouters s
+  where listed rid = listedDescriptor6 now s =<< rid `M.lookup` nsRouters s
 
 -- | Is there a running Tor exit at the IPv6 address whose IPv6 exit policy
 -- permits connections to the destination? Only the address in a relay's
@@ -362,6 +395,6 @@ exitAddressesTo6 :: POSIXTime -> NetworkState -> Destination6 -> [HostAddress6]
 exitAddressesTo6 now s dest =
   [ addr | (addr, rids) <- M.toAscList (nsAddrs6 s), any ok (S.elems rids) ]
   where
-    ok rid = case listedDescriptor now s =<< rid `M.lookup` nsRouters s of
+    ok rid = case listedDescriptor6 now s =<< rid `M.lookup` nsRouters s of
       Just d -> descriptorAcceptsDestination6 dest d
       Nothing -> False

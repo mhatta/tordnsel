@@ -30,7 +30,9 @@ data Router = Router
     -- | Whether we think this router is running.
     rtrIsRunning   :: !Bool,
     -- | The last time we received a router status entry for this router.
-    rtrLastStatus  :: !UTCTime }
+    rtrLastStatus  :: !UTCTime,
+    -- | The IPv6 address the consensus lists for this router ('rsORAddr6').
+    rtrConsensus6  :: !(Maybe HostAddress6) }
 
 -- | The results of exit tests.
 data TestResults = TestResults
@@ -53,8 +55,12 @@ data NetworkState = NetworkState
     -- | A map from IPv6 address to the routers accepting connections there
     -- (their descriptors' @or-address@ lines). Whether they exit to IPv6 is
     -- for the descriptor to say ('descExits6').
-    nsAddrs6 :: !(Map HostAddress6 (Set RouterID)) }
+    nsAddrs6 :: !(Map HostAddress6 (Set RouterID)),
+    -- | List the IPv6 address in a router's descriptor only if the consensus
+    -- lists the same one ('rtrConsensus6')? (The @RequireConsensusIPv6@
+    -- option.)
+    nsRequireConsensus6 :: !Bool }
 
 -- | The empty network state.
 emptyNetworkState :: NetworkState
-emptyNetworkState = NetworkState M.empty M.empty False M.empty
+emptyNetworkState = NetworkState M.empty M.empty False M.empty False

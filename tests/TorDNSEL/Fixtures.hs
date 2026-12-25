@@ -38,9 +38,10 @@ networkState = NetworkState
       , (ridB, router $ mkDescriptor (ip "10.0.0.12") (now - 3 * 86400) ridB policyA)
       , (ridC, router $ mkDescriptor (ip "10.0.0.13") (now - 3600) ridC policyC) ]
   , nsRequireRunning = False
-  , nsAddrs6 = M.empty }
+  , nsAddrs6 = M.empty
+  , nsRequireConsensus6 = False }
   where
-    router d = Router (Just d) Nothing True (utc now)
+    router d = Router (Just d) Nothing True (utc now) Nothing
     utc = posixSecondsToUTCTime
     policyA = [ Rule Reject 0 0 25 25, Rule Accept 0 0 0 65535 ]
     policyC = [ Rule Accept (ip "198.51.100.0") 0xffffff00 0 65535

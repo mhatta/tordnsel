@@ -25,7 +25,7 @@ import TorDNSEL.Document
 import TorDNSEL.ExitList
 import TorDNSEL.NetworkState.Internals
   ( maxRoutersPerTestedAddress, roomAtAddress, forgetTestedAddresses
-  , newDescriptor, expireOldInfo )
+  , newDescriptor, newRouterStatus, expireOldInfo )
 import TorDNSEL.NetworkState.Types
 import TorDNSEL.Fixtures (networkState, now, ridA)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
@@ -71,6 +71,23 @@ ipv6Exits = TestCase $ do
   -- routers that have been gone for a day are forgotten, addresses and all
   let later = posixSecondsToUTCTime (now + 2 * 86400)
   False @=? M.member c6 (nsAddrs6 (expireOldInfo later s2))
+  -- with RequireConsensusIPv6, only if the consensus lists the same address
+  let consensusSays a s = newRouterStatus utcNow s (RS ridD utcNow True a)
+      strict s = s { nsRequireConsensus6 = True }
+      verdict s = consensus6 =<< M.lookup ridD (nsRouters s)
+      listing s = ( isExitTo6 now s a6 DestAny6, exitAddressesTo6 now s DestAny6
+                  , exitFingerprints6 now s a6 DestAny6 )
+      yes = (True, [a6], [ridD])
+      no = (False, [], [])
+  [(Just is, whenLax, whenStrict) | (_, is, whenLax, whenStrict) <- cases yes no a6 b6]
+    @=? [ (verdict s, listing s, listing (strict s))
+        | (a, _, _, _) <- cases yes no a6 b6, let s = consensusSays a s1 ]
+  -- IPv4 is unaffected
+  True @=? isExitTo now (strict (consensusSays Nothing s1)) (ip "10.0.0.60") DestAny
+  where
+    cases yes no a6 b6 = [ (Just a6, SameAddress6, yes, yes)
+                         , (Just b6, OtherAddress6, yes, no)
+                         , (Nothing, NoAddress6, yes, no) ]
 
 -- | A descriptor published more than a day ahead of our clock is ignored: it
 -- would otherwise count as running forever, and keep newer real ones out.

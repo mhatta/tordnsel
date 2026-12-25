@@ -78,7 +78,7 @@ import qualified Data.ByteString as W
 import Data.ByteString (ByteString)
 import Data.Map (Map)
 import qualified Data.Map as M
-import Data.Maybe (fromMaybe, isNothing)
+import Data.Maybe (fromMaybe, isNothing, listToMaybe)
 import Data.Time (UTCTime)
 import Data.Time.Clock.POSIX
   (POSIXTime, utcTimeToPOSIXSeconds, posixSecondsToUTCTime)
@@ -167,6 +167,16 @@ maxOrAddresses6 = 1
 isGlobalUnicast6 :: HostAddress6 -> Bool
 isGlobalUnicast6 (a, _, _, _) = a .&. 0xe0000000 == 0x20000000
 
+-- | The address in an IPv6 address and port, as in @or-address@ lines of
+-- descriptors and \"a\" lines of the consensus: @[2001:db8::1]:9001@.
+-- 'Nothing' for IPv4 ones and anything malformed.
+parseORAddress6 :: ByteString -> Maybe HostAddress6
+parseORAddress6 arg
+  | Just ('[', rest) <- B.uncons arg
+  , (a, rest') <- B.break (== ']') rest
+  , B.pack "]:" `B.isPrefixOf` rest' = hush (inet_atoh6 a)
+  | otherwise = Nothing
+
 -- | Parse a router descriptor. Return the result or 'throwError' in the monad
 -- if the format is invalid.
 parseDescriptor :: MonadError ShowS m => Document -> m Descriptor
@@ -182,19 +192,12 @@ parseDescriptor items =
     -- if it isn't, the next is still one nobody has checked.
     let addrs6 = filter isGlobalUnicast6 . take 1 $
                    [ a | Item k (Just arg) _ <- items, k == B.pack "or-address"
-                       , Just a <- [orAddress6 arg] ]
+                       , Just a <- [parseORAddress6 arg] ]
         policy6 = maybe rejectAllPorts id $
                     hush . parsePortPolicy =<< hush (findArg (B.pack "ipv6-policy") items)
     return $! withIPv6 addrs6 policy6 (mkDescriptor address time fp exitPolicy)
   where
     isRule = (\k -> k == (B.pack "accept") || k == B.pack("reject")) . iKey
-
-    -- "[2001:db8::1]:9001"; IPv4 or-addresses are ignored.
-    orAddress6 arg
-      | Just ('[', rest) <- B.uncons arg
-      , (a, rest') <- B.break (== ']') rest
-      , B.pack "]:" `B.isPrefixOf` rest' = hush (inet_atoh6 a)
-      | otherwise = Nothing
 
     parseRouter router
       | _:address:_ <- B.splitWith isSpace router = inet_atoh address
@@ -275,7 +278,11 @@ data RouterStatus = RS
     -- | When this router's most recent descriptor was published.
     rsPublished :: !UTCTime,
     -- | Is this router running?
-    rsIsRunning :: !Bool }
+    rsIsRunning :: !Bool,
+    -- | The IPv6 address the consensus lists for it (its first \"a\" line),
+    -- if any. The directory authorities that have IPv6 connectivity connect
+    -- to the address in the descriptor before voting for it.
+    rsORAddr6   :: !(Maybe HostAddress6) }
   deriving Show
 
 -- | Parse a router status entry. Return the result or 'throwError' in the
@@ -291,6 +298,10 @@ data RouterStatus = RS
 --
 -- > r nickname identity YYYY-MM-DD HH:MM:SS address orport dirport
 --
+-- An IPv6 address follows on an \"a\" line of its own:
+--
+-- > a [2001:db8::1]:9001
+--
 -- Since Tor 0.4.8 the publication time in consensus entries is a fixed
 -- placeholder, so it must not be relied upon.
 parseRouterStatus :: MonadError ShowS m => Document -> m RouterStatus
@@ -298,6 +309,9 @@ parseRouterStatus items = do
   (rid,published) <- prependError ("Failed parsing router status entry: " ++)
                                   (parseRouter =<< findArg (B.pack "r") items)
   return $! RS rid published (parseStatus . hush $ findArg (B.pack "s") items)
+                           (listToMaybe [ a | Item k (Just arg) _ <- items
+                                            , k == B.pack "a"
+                                            , Just a <- [parseORAddress6 arg] ])
   where
     parseRouter router = case filter (not . B.null) $ B.splitWith isSpace router of
       [_, base64RouterID, _, date, time, _, _, _] -> go base64RouterID date time

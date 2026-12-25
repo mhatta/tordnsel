@@ -202,7 +202,8 @@ exitTestCookies = TestCase $ do
   let t = posixSecondsToUTCTime 0
       router n = Router Nothing (Just $ TestResults t
                    (M.fromList [(fromIntegral a, t) | a <- [1 .. n]])) True t
-  acceptTestedAddress (Router Nothing Nothing True t) 7 @? "first address refused"
+                        Nothing
+  acceptTestedAddress (Router Nothing Nothing True t Nothing) 7 @? "first address refused"
   acceptTestedAddress (router (maxTestedAddresses - 1)) 1000 @? "room refused"
   not (acceptTestedAddress (router maxTestedAddresses) 1000) @? "over the cap"
   acceptTestedAddress (router maxTestedAddresses) 1 @? "known address refused"
@@ -347,7 +348,7 @@ consensusEvent = TestCase $ do
 consensus :: Test
 consensus = TestCase $ do
   let later = posixSecondsToUTCTime (now + 3600)
-      rs rid = RS rid later True
+      rs rid = RS rid later True Nothing
       ns' = newConsensus later [rs ridA, rs ridC] networkState
       running rid = rtrIsRunning <$> M.lookup rid (nsRouters ns')
       lastStatus rid = rtrLastStatus <$> M.lookup rid (nsRouters ns')

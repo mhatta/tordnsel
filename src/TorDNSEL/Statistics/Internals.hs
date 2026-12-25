@@ -258,6 +258,13 @@ renderMetrics version s start now ns = B.pack . unlines $ concat
           fromIntegral . length $ exitAddressesTo now ns anyDestination)
       , ("{family=\"ipv6\"}",
           fromIntegral . length $ exitAddressesTo6 now ns DestAny6) ]
+  , metric "tordnsel_ipv6_exits" "gauge"
+      "Running relays that advertise an IPv6 address and exit to IPv6, by \
+      \whether the consensus lists the same address, another one or none."
+      [ ("{consensus=\"" ++ name ++ "\"}", fromIntegral . length $
+          filter (== Just is) ipv6Exits)
+      | (name, is) <- [ ("same", SameAddress6), ("other", OtherAddress6)
+                      , ("none", NoAddress6) ] ]
   , metric "tordnsel_tested_exit_addresses" "gauge"
       "Exit addresses found by our exit tests."
       [("", sum [ fromIntegral (M.size (tstAddresses t))
@@ -276,6 +283,9 @@ renderMetrics version s start now ns = B.pack . unlines $ concat
     descs = [ d | r <- M.elems routers, Just d <- [rtrDescriptor r] ]
     -- relays we'd list (see 'listedDescriptor'), and those that are exits
     listed = [ d | r <- M.elems routers, Just d <- [listedDescriptor now ns r] ]
+    ipv6Exits = [ consensus6 r | r <- M.elems routers, rtrIsRunning r
+                               , Just d <- [listedDescriptor now ns r]
+                               , descExits6 d ]
     count p = fromIntegral . length $ filter p descs
     counter name help v = metric name "counter" help [("", v)]
     metric :: String -> String -> String -> [(String, Integer)] -> [String]

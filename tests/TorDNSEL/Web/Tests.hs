@@ -454,6 +454,8 @@ endpoints = do
     -- 10.0.0.11 and 10.0.0.99 (tested) for ridA, 10.0.0.13 for ridC
     , "tordnsel_exit_addresses{family=\"ipv4\"} 3"
     , "tordnsel_exit_addresses{family=\"ipv6\"} 0"
+    , "tordnsel_ipv6_exits{consensus=\"same\"} 0"
+    , "tordnsel_ipv6_exits{consensus=\"none\"} 0"
     , "tordnsel_tested_exit_addresses 1"
     , "tordnsel_complex_exit_policies 0"
     , "# TYPE tordnsel_dns_responses_total counter" ]

@@ -72,6 +72,9 @@ tests = TestList . map TestCase $
   , Just ([], False)
       @=? fmap (\c -> (cfExitTestIgnoreAddresses c, cfRequireRunningFlag c))
                (hush (makeConfig config))
+  , Just [False, True]
+      @=? mapM (fmap cfRequireConsensusIPv6 . hush . makeConfig)
+               [config, M.insert "requireconsensusipv6" "true" config]
   , Nothing @=? fmap cfExitTestIgnoreAddresses (hush . makeConfig $
                   M.insert "exittestignoreaddress" "not-an-address" config) ]
 

@@ -141,7 +141,9 @@ data NetworkStateManagerConfig = NetworkStateManagerConfig
     -- | Addresses that exit tests may never show a router exiting from.
     nsmcfExitTestIgnore   :: ![AddressPattern],
     -- | List only routers the consensus says are running.
-    nsmcfRequireRunning   :: !Bool } deriving Eq
+    nsmcfRequireRunning   :: !Bool,
+    -- | List a descriptor's IPv6 address only if the consensus has it too.
+    nsmcfRequireConsensus6 :: !Bool } deriving Eq
 
 -- | The exit test configuration.
 data ExitTestConfig = ExitTestConfig
@@ -213,7 +215,8 @@ startNetworkStateManager initConf = do
     (controller,deadTid) <- startTorController net initConf Nothing
     let emptyState = ManagerState
                        emptyNetworkState
-                         { nsRequireRunning = nsmcfRequireRunning initConf }
+                         { nsRequireRunning = nsmcfRequireRunning initConf
+                         , nsRequireConsensus6 = nsmcfRequireConsensus6 initConf }
                        controller (S.singleton deadTid) Nothing
     initState <- case nsmcfExitTestConfig initConf of
       -- Only fork exit test threads when the controller is running.
@@ -422,6 +425,10 @@ handleMessage net conf (Reconfigure reconf signal)
       when (nsmcfRequireRunning conf /= nsmcfRequireRunning newConf) $ do
         ns <- gets networkState
         modifyNetworkState ns { nsRequireRunning = nsmcfRequireRunning newConf }
+      when (nsmcfRequireConsensus6 conf /= nsmcfRequireConsensus6 newConf) $ do
+        ns <- gets networkState
+        modifyNetworkState ns
+          { nsRequireConsensus6 = nsmcfRequireConsensus6 newConf }
       when (nsmcfExitLists conf /= nsmcfExitLists newConf) $ do
         log Info "Exit lists changed; working out their answers again."
         let rehit r = r { rtrDescriptor = withListHits (nsmcfExitLists newConf)
@@ -729,7 +736,7 @@ terminateExitTests testState = do
 -- | Merge a list of exit addresses from the store with the network state.
 mergeExitAddrsWithNetState :: [ExitAddress] -> NetworkState -> NetworkState
 mergeExitAddrsWithNetState = flip $ L.foldl' mergeAddr where
-  mergeAddr ns@(NetworkState addrs rtrs _ _) (ExitAddress rid pub status exits) =
+  mergeAddr ns@NetworkState { nsAddrs = addrs, nsRouters = rtrs } (ExitAddress rid pub status exits) =
     ns { nsAddrs = addrs', nsRouters = M.insert rid router' rtrs }
     where
       old = M.lookup rid rtrs
@@ -746,7 +753,7 @@ mergeExitAddrsWithNetState = flip $ L.foldl' mergeAddr where
                         (filter ((/= listenAddr) . Just) dropped)
       tests' = TestResults (maybe pub (max pub . tstPublished) oldTests) exits'
       router' = case old of
-        Nothing -> Router Nothing (Just $! tests') False status
+        Nothing -> Router Nothing (Just $! tests') False status Nothing
         Just r  -> r { rtrTestResults = Just $! tests' }
 
 -- | Keep the @n@ addresses seen most recently.
@@ -862,12 +869,12 @@ newDescriptor4 now s !newD
       adjust' (\r -> r { rtrDescriptor = Just newD
                        , rtrTestResults = updateTests oldAddr r })
               rid (nsRouters s)
-    updateTests oldAddr (Router _ (Just test) _ _)
+    updateTests oldAddr Router { rtrTestResults = Just test }
       | not (M.null addrs') = Just $! test { tstAddresses = addrs' }
       where addrs' = M.delete oldAddr (tstAddresses test)
     updateTests _ _ = Nothing
     insertRouters =
-      mapInsert' rid (Router (Just newD) Nothing False now) (nsRouters s)
+      mapInsert' rid (Router (Just newD) Nothing False now Nothing) (nsRouters s)
     insertAddr d = insertAddress (descListenAddr d) rid
     deleteAddr d = deleteAddress (descListenAddr d) rid
     rid = descRouterID newD
@@ -899,8 +906,9 @@ newRouterStatus now s rs =
   s { nsRouters = alter' (Just . maybe newRouter updateRouter)
                          (rsRouterID rs) (nsRouters s) }
   where
-    newRouter = Router Nothing Nothing (rsIsRunning rs) now
-    updateRouter r = r { rtrIsRunning = rsIsRunning rs, rtrLastStatus = now }
+    newRouter = Router Nothing Nothing (rsIsRunning rs) now (rsORAddr6 rs)
+    updateRouter r = r { rtrIsRunning = rsIsRunning rs, rtrLastStatus = now
+                       , rtrConsensus6 = rsORAddr6 rs }
 
 -- | Discard routers whose last status update was received more than
 -- @maxRouterAge@ seconds ago and exit test results older than @maxExitTestAge@.
@@ -913,7 +921,8 @@ expireOldInfo now s =
       L.foldl' (\m' a -> deleteAddress a rid m') m
              (maybe [] descOrAddrs6 (rtrDescriptor r))
     (addrs'',routers'') = M.mapAccumWithKey updateTests addrs' routers'
-    updateTests addrs rid r@(Router d (Just test) _ _)
+    updateTests addrs rid r@Router { rtrDescriptor = d
+                                   , rtrTestResults = Just test }
       | M.null oldExits    = (addrs, r)
       | M.null recentExits = update Nothing
       | otherwise          = update (Just $! test {tstAddresses = recentExits})
@@ -948,7 +957,7 @@ forgetTestedAddresses :: (HostAddress -> Bool) -> NetworkState -> NetworkState
 forgetTestedAddresses forget s = s { nsAddrs = addrs', nsRouters = routers' }
   where
     (addrs', routers') = M.mapAccumWithKey update (nsAddrs s) (nsRouters s)
-    update addrs rid r@(Router d (Just test) _ _)
+    update addrs rid r@Router { rtrDescriptor = d, rtrTestResults = Just test }
       | M.null gone = (addrs, r)
       | otherwise   = (addrs'', r { rtrTestResults = test' })
       where
