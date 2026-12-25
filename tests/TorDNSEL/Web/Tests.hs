@@ -499,6 +499,29 @@ endpoints = do
   "127.0.0.1" @=? ipOf' (viaProxy "10.0.0.99, junk" proxy)
   "2001:db8::1" @=? ipOf' (viaProxy "[2001:db8::1]" proxy)
 
+  -- what the client itself sent, to the left of the address the proxy
+  -- added, doesn't matter, whatever it is
+  "192.0.2.7" @=? ipOf' (viaProxy "junk, 192.0.2.7" proxy)
+  "192.0.2.7" @=? ipOf' (viaProxy "127.0.0.1, , ::zz, 192.0.2.7, 10.1.2.3" proxy)
+  -- with a port
+  "192.0.2.7" @=? ipOf' (viaProxy "192.0.2.7:4711" proxy)
+  "127.0.0.1" @=? ipOf' (viaProxy "192.0.2.7:x" proxy)
+  -- nor does it get anyone the proxy's privileges: neither its metrics nor
+  -- its freedom from the rate limit
+  let asProxy = proxied { webMetricsAllowFrom = [Net4 (ip "127.0.0.1") 0xffffffff]
+                        , webRateLimit = 1 }
+      withXff p xff = Request "GET" p [] [("x-forwarded-for", xff)]
+      metricsFor xff = status <$> metricsResponse asProxy proxy (withXff "/metrics" xff)
+      twice xff = do
+        l <- newIORef emptyRateLimiter
+        mapM (\_ -> admitRequest l asProxy now proxy (withXff "/api/ip" xff))
+             [1, 2 :: Int]
+  ([404, 404, 404, 200] @=?) =<<
+    mapM metricsFor ["junk, 192.0.2.7", "192.0.2.7", "junk", "127.0.0.1"]
+  (replicate 3 [True, False] @=?) =<<
+    mapM twice ["junk, 192.0.2.7", "192.0.2.7", "junk"]
+  ([True, True] @=?) =<< twice "127.0.0.1"
+
   -- /metrics: only for the configured clients; for others it doesn't exist
   let metricsReq = Request "GET" "/metrics" [] []
       allowed = conf { webMetricsAllowFrom = [Net4 (ip "192.0.2.0") 0xffffff00] }

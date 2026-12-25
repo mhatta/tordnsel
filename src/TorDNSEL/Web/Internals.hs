@@ -365,17 +365,20 @@ serveClient limiter conf waitForHead client clientAddr = do
 -- | May this client's request be answered now, or has its network made too
 -- many ('webRateLimit')? A client behind a reverse proxy we trust is judged by
 -- its own address ('clientAddress'). There's no limit for loopback clients or
--- for trusted proxies themselves, whose requests may be anyone's.
+-- for trusted proxies themselves. Requests that a proxy passes on without
+-- telling whose they are ('knownClient') count as one client's, the proxy's.
 admitRequest :: IORef RateLimiter -> WebConfig -> POSIXTime -> SockAddr
              -> Request -> IO Bool
 admitRequest limiter conf now peer req
-  | webRateLimit conf <= 0 || isLoopback client || trusted = return True
+  | webRateLimit conf <= 0 || exempt = return True
   | otherwise = atomicModifyIORef' limiter $ \rl ->
       let (d, rl') = rateLimitCost (requestCost req) (webRateLimit conf) now
                                    client rl
       in (rl', d == Allow)
   where
-    client = clientAddress (webTrustedProxies conf) peer req
+    known = knownClient (webTrustedProxies conf) peer req
+    client = fromMaybe peer known
+    exempt = isJust known && (isLoopback client || trusted)
     trusted = maybe False (matchesAny (webTrustedProxies conf))
                     (hostAddressOf client)
 
@@ -486,8 +489,8 @@ metricsResponse conf peer req
                 "only GET and HEAD are supported")
         { respHeaders = [ (B.pack "Allow", B.pack "GET, HEAD")
                         , contentType "application/json" ] }
-  | maybe False (matchesAny (webMetricsAllowFrom conf)) . hostAddressOf $
-      clientAddress (webTrustedProxies conf) peer req = do
+  | maybe False (matchesAny (webMetricsAllowFrom conf)) $
+      hostAddressOf =<< knownClient (webTrustedProxies conf) peer req = do
         body <- webMetrics conf
         return $ Response 200 (B.pack "OK")
           [ contentType "text/plain; version=0.0.4; charset=utf-8"
@@ -865,16 +868,26 @@ handleRequest conf now ns peerAddr localAddr req
 -- appends the address it got the request from, and only the ones we trust
 -- can be believed). If the header is missing or malformed, it's the proxy.
 clientAddress :: [AddressPattern] -> SockAddr -> Request -> SockAddr
-clientAddress trusted peer req
+clientAddress trusted peer = fromMaybe peer . knownClient trusted peer
+
+-- | 'clientAddress', or 'Nothing' if a proxy we trust passed on something we
+-- can't make out. Such a request may be anyone's, so it mustn't get what we
+-- allow the proxy.
+--
+-- What's to the left of the client's address was sent by the client, who can
+-- write anything there, so we don't look at it, not even to see whether it's
+-- well-formed.
+knownClient :: [AddressPattern] -> SockAddr -> Request -> Maybe SockAddr
+knownClient trusted peer req
   | Just peerHost <- hostAddressOf peer, matchesAny trusted peerHost
-  , not (null forwarded)
-  = case mapM parseHost (reverse forwarded) of
-      Nothing -> peer
-      Just hosts -> case dropWhile (matchesAny trusted) hosts of
-        h : _ -> toSockAddr h
-        []    -> toSockAddr (last hosts)
-  | otherwise = peer
+  = go peer (reverse forwarded)
+  | otherwise = Just peer
   where
+    go nearest [] = Just nearest
+    go _ (entry : rest) = do
+      host <- parseHost entry
+      if matchesAny trusted host then go (toSockAddr host) rest
+                                 else Just (toSockAddr host)
     forwarded = [ entry | (name, value) <- reqHeaders req
                         , name == B.pack "x-forwarded-for"
                         , entry <- map trim (B.split ',' value)
@@ -883,6 +896,9 @@ clientAddress trusted peer req
     parseHost e
       | Right a <- inet_atoh e = Just (Host4 a)
       | Right a <- inet_atoh6 (unbracket e) = Just (Host6 a)
+      -- some proxies add the client's port
+      | (a', port) <- B.break (== ':') e, Right a <- inet_atoh a'
+      , Right _ <- (parsePort (B.drop 1 port) :: Either ShowS Port) = Just (Host4 a)
       | otherwise = Nothing
     unbracket e | B.pack "[" `B.isPrefixOf` e = B.takeWhile (/= ']') (B.drop 1 e)
                 | otherwise = e
