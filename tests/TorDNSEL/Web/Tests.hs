@@ -14,7 +14,7 @@ module TorDNSEL.Web.Tests (tests) where
 import Control.Concurrent (threadDelay)
 import qualified Control.Exception as E
 import qualified Data.ByteString.Char8 as B
-import Data.IORef (readIORef)
+import Data.IORef (readIORef, newIORef, modifyIORef)
 import qualified Data.Map as M
 import Data.Time.Clock.POSIX (getPOSIXTime, posixSecondsToUTCTime)
 import Network.Socket
@@ -32,6 +32,7 @@ import TorDNSEL.Directory.Internals
 import TorDNSEL.ExitList
 import TorDNSEL.NetworkState.Internals (newDescriptor)
 import TorDNSEL.Fixtures
+import TorDNSEL.RateLimit (emptyRateLimiter)
 import TorDNSEL.Util
 import TorDNSEL.Statistics.Internals (Stats(..), renderMetrics)
 import TorDNSEL.Web.Internals
@@ -40,7 +41,49 @@ import TorDNSEL.NetworkState.Types (NetworkState(..), emptyNetworkState)
 tests :: Test
 tests = TestList [ requests, json, TestCase endpoints, TestCase limits
                  , TestCase terminateAfterRequest, TestCase bulkCaching
-                 , TestCase connLimits, TestCase trustedMeanwhile ]
+                 , TestCase connLimits, TestCase trustedMeanwhile
+                 , TestCase requestRates ]
+
+-- | Each client network may make so many requests per second; more are
+-- answered 429. Clients behind a trusted proxy are told apart, and neither
+-- the proxy itself nor loopback clients are limited.
+requestRates :: IO ()
+requestRates = do
+  listener <- socket AF_INET Stream 0
+  bind listener (SockAddrInet 0 (htonl $ ip "127.0.0.1"))
+  listen listener 32
+  addr <- getSocketName listener
+  limited <- newIORef (0 :: Int)
+  let conf = WebConfig [listener] M.empty Nothing (return ())
+               [Net4 (ip "127.0.0.1") 0xffffffff] [] (return "") 2
+               (modifyIORef limited (+ 1))
+  web <- startWebServer conf
+  let ask xff = E.bracket (socket AF_INET Stream 0) close $ \c -> do
+        connect c addr
+        NSB.sendAll c $ B.concat ["GET /api/ip HTTP/1.1\r\n", xff, "\r\n"]
+        reply <- NSB.recv c 4096
+        return (B.take 3 (B.drop 9 reply))
+      from a = ask (B.concat ["X-Forwarded-For: ", a, "\r\n"])
+  -- (more than three tries, in case the machine is slow)
+  first <- mapM from (concat (replicate 15 ["192.0.2.1", "192.0.2.99"]))
+  other <- from "198.51.100.1"
+  proxy <- mapM ask (replicate 4 "")
+  terminateWebServer Nothing web
+  (["200", "200"], True, "200") @=? (take 2 first, "429" `elem` first, other)
+  replicate 4 "200" @=? proxy
+  (length (filter (== "429") first) @=?) =<< readIORef limited
+  -- a list for one destination counts as ten requests; a second later,
+  -- there's room again; without a limit, there always is
+  let req p = maybe (error "bad request") id $
+                parseRequest (B.concat ["GET ", p, " HTTP/1.1"])
+      costly = req "/torbulkexitlist?ip=1.2.3.4"
+      client = SockAddrInet 4000 (htonl $ ip "192.0.2.1")
+      admit rate t r l = admitRequest l conf { webRateLimit = rate } t client r
+  l <- newIORef emptyRateLimiter
+  now1 <- mapM (\r -> admit 11 1000 r l) [costly, req "/api/ip", req "/api/ip"]
+  [True, True, False] @=? now1
+  (True @=?) =<< admit 11 1001 costly l
+  (replicate 5 True @=?) =<< mapM (\r -> admit 0 1001 r l) (replicate 5 costly)
 
 -- | Connections are counted in nested client networks: a /24 and a /16 for
 -- IPv4, a /56, a /48 and a /32 for IPv6.
@@ -139,7 +182,8 @@ limits = do
   listen listener 32
   addr <- getSocketName listener
   web <- startWebServer
-           (WebConfig [listener] M.empty Nothing (return ()) [] [] (return ""))
+           (WebConfig [listener] M.empty Nothing (return ()) [] [] (return "")
+                      0 (return ()))
   let openFrom src = do
         c <- socket AF_INET Stream 0
         bind c (SockAddrInet 0 (htonl $ ip src))
@@ -183,7 +227,8 @@ trustedMeanwhile = do
   listen listener 32
   addr <- getSocketName listener
   web <- startWebServer
-           (WebConfig [listener] M.empty Nothing (return ()) [] [] (return ""))
+           (WebConfig [listener] M.empty Nothing (return ()) [] [] (return "")
+                      0 (return ()))
   let open1 = do c <- socket AF_INET Stream 0; connect c addr; return c
       trust ps = reconfigureWebServer (\c -> c { webTrustedProxies = ps }) web
   silent <- mapM (const open1) [1 .. 8 :: Int]
@@ -211,7 +256,8 @@ terminateAfterRequest = mapM_ (const once) [1 .. 50 :: Int]
       listen listener 8
       addr <- getSocketName listener
       web <- startWebServer
-               (WebConfig [listener] M.empty Nothing (return ()) [] [] (return ""))
+               (WebConfig [listener] M.empty Nothing (return ()) [] [] (return "")
+                      0 (return ()))
       c <- socket AF_INET Stream 0
       connect c addr
       NSB.sendAll c "GET /api/v1/lists HTTP/1.0\r\n\r\n"
@@ -266,7 +312,7 @@ endpoints :: IO ()
 endpoints = do
   sock <- socket AF_INET Stream 0
   let conf = WebConfig [sock] lists Nothing (return ()) [] []
-                       (return "tordnsel_up 1\n")
+                       (return "tordnsel_up 1\n") 0 (return ())
       get' path client = handleRequest conf now networkState client local
         (maybe (error "bad request") id $ parseRequest $
            B.concat ["GET ", path, " HTTP/1.1"])
@@ -437,7 +483,7 @@ endpoints = do
                         metricsReq
   404 @=? status m3
   -- rendered from the statistics and the network state
-  let text = renderMetrics "9.9" (Stats 10 20 3 4 5 6 7 8) 1700000000 now
+  let text = renderMetrics "9.9" (Stats 10 20 3 4 5 6 7 8 9) 1700000000 now
                            networkState
       has l = (l `elem` B.lines text) @? ("missing: " ++ B.unpack l)
   mapM_ has
@@ -447,6 +493,7 @@ endpoints = do
     , "tordnsel_dns_responses_total{result=\"positive\"} 4"
     , "tordnsel_dns_responses_total{result=\"rate_limited\"} 8"
     , "tordnsel_http_requests_total 7"
+    , "tordnsel_http_rate_limited_total 9"
     -- ridB's descriptor is three days old
     , "tordnsel_relays{state=\"known\"} 3"
     , "tordnsel_relays{state=\"running\"} 2"

@@ -63,6 +63,8 @@ module TorDNSEL.Web.Internals (
   , parseRequest
   , renderResponse
   , handleRequest
+  , admitRequest
+  , requestCost
   , cacheable
   , cachedResponse
   , bulkCacheTTL
@@ -108,6 +110,7 @@ import TorDNSEL.Log
 import TorDNSEL.NetworkState
 import TorDNSEL.NetworkState.Storage (mkExitAddress, renderExitAddress)
 import TorDNSEL.NetworkState.Types
+import TorDNSEL.RateLimit
 import TorDNSEL.Util
 
 --------------------------------------------------------------------------------
@@ -130,13 +133,19 @@ data WebConfig = WebConfig
   , webMetricsAllowFrom :: ![AddressPattern]
     -- | Render the metrics.
   , webMetrics       :: !(IO ByteString)
+    -- | Requests per second allowed to each client network, or 0 for no
+    -- limit (see 'admitRequest').
+  , webRateLimit     :: !Int
+    -- | Count refused requests for statistics.
+  , webLimitedStats  :: !(IO ())
   }
 
 instance Eq WebConfig where
   x == y = webSockets x == webSockets y && webLists x == webLists y &&
            webPublicAddress x == webPublicAddress y &&
            webTrustedProxies x == webTrustedProxies y &&
-           webMetricsAllowFrom x == webMetricsAllowFrom y
+           webMetricsAllowFrom x == webMetricsAllowFrom y &&
+           webRateLimit x == webRateLimit y
 
 -- | A handle to the web server thread.
 data WebServer = WebServer (WebMessage -> IO ()) ThreadId
@@ -172,6 +181,7 @@ startWebServer initConf = do
   log Info "Starting web server."
   chan <- newMsgChan
   sem <- newQSem maxHandlers
+  limiter <- newIORef emptyRateLimiter
   tid <- forkLinkIO $ do
     setTrapExit $ (writeMsgChan chan .) . Exit
     initListeners <- forkListeners chan sem (webSockets initConf)
@@ -210,7 +220,7 @@ startWebServer initConf = do
                        (`E.finally` closeSocket client) $ do
             webRequestStats conf
             r <- E.try . timeout allowed $
-                   serveClient conf waitForHead client addr
+                   serveClient limiter conf waitForHead client addr
             case r of
               Left (e :: E.IOException) ->
                 log Debug "Error serving web client " addr ": " e
@@ -322,21 +332,61 @@ terminateWebServer mbWait (WebServer send tid) =
 
 -- | Read a request from a client, answer it, and close the connection. The
 -- request head must arrive within the given time, in microseconds.
-serveClient :: WebConfig -> Int -> Socket -> SockAddr -> IO ()
-serveClient conf waitForHead client clientAddr = do
+serveClient
+  :: IORef RateLimiter -> WebConfig -> Int -> Socket -> SockAddr -> IO ()
+serveClient limiter conf waitForHead client clientAddr = do
   raw <- fmap join . timeout waitForHead $ readRequestHead client
   response <- case raw >>= parseRequest of
     Nothing -> return $ errorResponse 400 "Bad Request" "malformed request"
-    Just req
-      | reqPath req == B.pack "/metrics" -> metricsResponse conf clientAddr req
-      | otherwise -> do
+    Just req -> do
+      now <- getPOSIXTime
+      admitted <- admitRequest limiter conf now clientAddr req
+      if admitted then answerRequest now req
+                  else webLimitedStats conf >> return tooManyRequests
+  sendAll client $ renderResponse response
+  where
+    answerRequest now req
+      | reqPath req == B.pack "/metrics" = metricsResponse conf clientAddr req
+      | otherwise = do
           localAddr <- getSocketName client
-          now <- getPOSIXTime
           ns <- readNetworkState
           let answer = handleRequest conf now ns clientAddr localAddr req
           if cacheable req then cachedResponse now ns req answer
                            else return answer
-  sendAll client $ renderResponse response
+
+--------------------------------------------------------------------------------
+-- Rate limiting
+
+-- | May this client's request be answered now, or has its network made too
+-- many ('webRateLimit')? A client behind a reverse proxy we trust is judged by
+-- its own address ('clientAddress'). There's no limit for loopback clients or
+-- for trusted proxies themselves, whose requests may be anyone's.
+admitRequest :: IORef RateLimiter -> WebConfig -> POSIXTime -> SockAddr
+             -> Request -> IO Bool
+admitRequest limiter conf now peer req
+  | webRateLimit conf <= 0 || isLoopback client || trusted = return True
+  | otherwise = atomicModifyIORef' limiter $ \rl ->
+      let (d, rl') = rateLimitCost (requestCost req) (webRateLimit conf) now
+                                   client rl
+      in (rl', d == Allow)
+  where
+    client = clientAddress (webTrustedProxies conf) peer req
+    trusted = maybe False (matchesAny (webTrustedProxies conf))
+                    (hostAddressOf client)
+
+-- | How many requests a request counts as. The lists for one destination
+-- take a pass over every router each, one at a time ('bulkLock'), so a client
+-- asking for many would keep others waiting.
+requestCost :: Request -> Int
+requestCost req
+  | cacheable req && not (null (reqQuery req)) = 10
+  | otherwise                                  = 1
+
+-- | The answer to a client over its limit. Tokens come back every second.
+tooManyRequests :: Response
+tooManyRequests = resp { respHeaders =
+    respHeaders resp ++ [(B.pack "Retry-After", B.pack "1")] }
+  where resp = errorResponse 429 "Too Many Requests" "too many requests"
 
 --------------------------------------------------------------------------------
 -- Caching the bulk lists

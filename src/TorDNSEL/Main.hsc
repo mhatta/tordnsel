@@ -574,7 +574,9 @@ mkWebConfig conf socks = WebConfig
   , webTrustedProxies = cfHTTPTrustedProxies conf
   , webMetricsAllowFrom = cfHTTPMetricsAllowFrom conf
   , webMetrics = currentMetrics VERSION
-  , webRequestStats = incrementHTTPRequests }
+  , webRequestStats = incrementHTTPRequests
+  , webRateLimit = cfHTTPRateLimit conf
+  , webLimitedStats = incrementHTTPLimited }
 
 -- | Return the exit test config.
 mkExitTestConfig :: StaticState -> Map SockAddr (Maybe Socket) -> Config

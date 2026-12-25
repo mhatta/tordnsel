@@ -52,12 +52,14 @@ import TorDNSEL.Util
 -- sent.
 data Stats = Stats
   { bytesRecv, bytesSent, dgramsRecv, positives
-  , negatives, others, httpRequests, rateLimited :: !Integer }
+  , negatives, others, httpRequests, rateLimited
+    -- | Requests to the web interface refused by its rate limit.
+  , httpLimited :: !Integer }
 
 -- | The current statistics state.
 statsState :: MVar Stats
 {-# NOINLINE statsState #-}
-statsState = unsafePerformIO . newMVar $ Stats 0 0 0 0 0 0 0 0
+statsState = unsafePerformIO . newMVar $ Stats 0 0 0 0 0 0 0 0 0
 
 -- | When we started, for metrics. Set by 'startStatsServer'.
 startTimeRef :: IORef POSIXTime
@@ -176,7 +178,8 @@ renderStats s = B.concat . map line $
   , B.pack "NegativesSent "     ~> negatives
   , B.pack "OthersSent "        ~> others
   , B.pack "HTTPRequests "      ~> httpRequests
-  , B.pack "RateLimited "       ~> rateLimited ]
+  , B.pack "RateLimited "       ~> rateLimited
+  , B.pack "HTTPRateLimited "   ~> httpLimited ]
   where
     line (x,f) = x `B.append` (B.pack . show $ f s) `B.append` B.pack "\r\n"
     (~>) = (,)
@@ -197,6 +200,11 @@ incrementBytes received sent =
 incrementHTTPRequests :: IO ()
 incrementHTTPRequests =
   modifyMVar_ statsState $ \s -> return $! s { httpRequests = httpRequests s + 1 }
+
+-- | Increment the count of HTTP requests refused by the rate limit.
+incrementHTTPLimited :: IO ()
+incrementHTTPLimited =
+  modifyMVar_ statsState $ \s -> return $! s { httpLimited = httpLimited s + 1 }
 
 -- | Increment the count of DNSEL responses.
 incrementResponses :: ResponseType -> IO ()
@@ -243,6 +251,8 @@ renderMetrics version s start now ns = B.pack . unlines $ concat
       , ("{result=\"rate_limited\"}", rateLimited s) ]
   , counter "tordnsel_http_requests_total"
       "Requests to the web interface." (httpRequests s)
+  , counter "tordnsel_http_rate_limited_total"
+      "Requests to the web interface refused by HTTPRateLimit." (httpLimited s)
   , metric "tordnsel_relays" "gauge"
       "Relays we know of, and those we think are running."
       [ ("{state=\"known\"}", fromIntegral (M.size routers))

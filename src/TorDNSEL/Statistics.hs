@@ -19,6 +19,7 @@ module TorDNSEL.Statistics (
   , incrementBytes
   , incrementResponses
   , incrementHTTPRequests
+  , incrementHTTPLimited
   , currentMetrics
   ) where
 

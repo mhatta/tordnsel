@@ -127,6 +127,9 @@ data Config = Config
     -- | List the IPv6 address in a relay's descriptor only if the consensus
     -- lists it too.
   , cfRequireConsensusIPv6 :: Bool
+    -- | Requests per second to the web interface allowed to each client
+    -- network, or 0 for no limit.
+  , cfHTTPRateLimit       :: Int
   } deriving Show
 
 -- | Exit test configuration options.
@@ -170,7 +173,8 @@ knownConfigItems
   , "HTTPMetricsAllowFrom"
   , "ExitTestIgnoreAddress"
   , "RequireRunningFlag"
-  , "RequireConsensusIPv6" ]
+  , "RequireConsensusIPv6"
+  , "HTTPRateLimit" ]
 
 -- | Config items that may be given more than once. Their values are joined
 -- with newlines.
@@ -209,13 +213,14 @@ makeConfig conf =
     "ExitList" `ap`
     listenAddresses "HTTPListenAddress" `app`
     "HTTPPublicAddress" `ap`
-    rateLimit `app`
+    rateLimit "DNSRateLimit" `app`
     "HTTPTrustedProxy" `app`
     "DNSClientSubnet" `app`
     "HTTPMetricsAllowFrom" `app`
     "ExitTestIgnoreAddress" `app`
     "RequireRunningFlag" `app`
-    "RequireConsensusIPv6"
+    "RequireConsensusIPv6" `ap`
+    rateLimit "HTTPRateLimit"
   where
     conf' = M.union conf . M.fromList . map (toItem *** toItem) $
       [ "DNSListenAddress"    ~> "127.0.0.1:53"
@@ -225,6 +230,7 @@ makeConfig conf =
       , "TorSocksAddress"     ~> "127.0.0.1:9050"
       , "Log"                 ~> "notice stdout"
       , "DNSRateLimit"        ~> "100"
+      , "HTTPRateLimit"       ~> "100"
       , "DNSClientSubnet"     ~> "True"
       , "RequireRunningFlag"  ~> "False"
       , "RequireConsensusIPv6" ~> "False" ]
@@ -251,10 +257,10 @@ makeConfig conf =
       cat "Parsing \"" item "\" failed: " (show a)
           " is a Unix socket; an IP address and port are needed."
     checkInet _ a = return a
-    rateLimit = do
-      r <- parse (B.pack "DNSRateLimit") conf'
+    rateLimit item = do
+      r <- parse (B.pack item) conf'
       if r < 0
-        then throwError ("DNSRateLimit must not be negative." ++)
+        then throwError $ cat item " must not be negative."
         else return (r :: Int)
     testConf = do
       concTests <- parse (B.pack "EnableActiveTesting") conf'

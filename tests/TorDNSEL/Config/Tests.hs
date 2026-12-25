@@ -75,6 +75,10 @@ tests = TestList . map TestCase $
   , Just [False, True]
       @=? mapM (fmap cfRequireConsensusIPv6 . hush . makeConfig)
                [config, M.insert "requireconsensusipv6" "true" config]
+  , [Just 100, Just 0, Nothing]
+      @=? map (fmap cfHTTPRateLimit . hush . makeConfig)
+              [ config, M.insert "httpratelimit" "0" config
+              , M.insert "httpratelimit" "-1" config ]
   , Nothing @=? fmap cfExitTestIgnoreAddresses (hush . makeConfig $
                   M.insert "exittestignoreaddress" "not-an-address" config) ]
 
