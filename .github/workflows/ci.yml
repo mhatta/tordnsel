@@ -76,12 +76,11 @@ jobs:
           # The last chutney with the old command line (the GitHub mirror,
           # frozen since chutney moved to Tor's GitLab).
           - chutney: legacy
-            experimental: false
-          # Current chutney. Not required to pass until it has been seen to
-          # work; then pin it to a commit and drop "experimental".
+          # Current chutney, at a commit this test is known to pass with.
+          # Move it forward now and then ("git ls-remote" the repository
+          # below), so that changes in chutney don't break our builds.
           - chutney: current
-            experimental: true
-    continue-on-error: ${{ matrix.experimental }}
+            commit: 379b689e3b6cea2b43cb451c116c3c7b79a0e5c8
     steps:
       - uses: actions/checkout@v6
       - name: Get chutney (legacy)
@@ -94,7 +93,10 @@ jobs:
       - name: Get chutney (current)
         if: matrix.chutney == 'current'
         run: |
-          git clone --depth 1 https://gitlab.torproject.org/tpo/core/chutney.git chutney
+          git init -q chutney
+          git -C chutney fetch -q --depth 1 \
+            https://gitlab.torproject.org/tpo/core/chutney.git ${{ matrix.commit }}
+          git -C chutney checkout -q FETCH_HEAD
           git -C chutney log -1 --format='chutney %H %cd'
       - name: Install dependencies
         run: |
