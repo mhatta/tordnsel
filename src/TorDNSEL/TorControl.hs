@@ -55,6 +55,7 @@ module TorDNSEL.TorControl (
   , setConfWithRollback
   , fetchUselessDescriptors
   , fetchDirInfoEarly
+  , allowNonRFC953Hostnames
 
   -- * Asynchronous events
   , EventHandler

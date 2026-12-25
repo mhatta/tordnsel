@@ -15,6 +15,7 @@
 module TorDNSEL.Config (
     Config(..)
   , TestConfig(..)
+  , testListenSockAddrs
   , parseConfigFile
   , parseConfigArgs
   , makeConfig

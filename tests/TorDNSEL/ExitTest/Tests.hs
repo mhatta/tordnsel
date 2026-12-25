@@ -16,19 +16,74 @@ import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.QSemN (newQSemN, waitQSemN, signalQSemN)
 import qualified Control.Exception as E
 import qualified Data.ByteString.Char8 as B
+import qualified Data.Map as M
+import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Network.Socket
-  (socketPair, Family(AF_UNIX), SocketType(Stream), socketToHandle, close)
+  ( socketPair, Family(AF_UNIX), SocketType(Stream), socketToHandle, close
+  , SockAddr(..) )
 import qualified Network.Socket.ByteString as NSB
 import System.IO (IOMode(ReadWriteMode))
 import System.Timeout (timeout)
 import Test.HUnit (Test(..), (@=?))
 
+import TorDNSEL.AddressPattern (HostAddressAny(..), IPVersion(..))
+import TorDNSEL.Directory.Internals
+import qualified TorDNSEL.DistinctQueue as Q
+import TorDNSEL.ExitTest.Initiator.Internals
+import TorDNSEL.ExitTest.Request (Cookie(..))
 import TorDNSEL.ExitTest.Server.Internals (changeHandlerLimit)
+import TorDNSEL.Fixtures
+import TorDNSEL.NetworkState.Types
 import TorDNSEL.Socks.Internals
 import TorDNSEL.Util (Port(..))
 
 tests :: Test
-tests = TestList [TestCase lowerLimit, TestCase socksConnections]
+tests = TestList [ TestCase lowerLimit, TestCase socksConnections
+                 , TestCase scheduling ]
+
+-- | Tests over IPv4 and IPv6 are scheduled independently: which routers
+-- permit connections to us over each, and haven't been tested yet.
+scheduling :: IO ()
+scheduling = do
+  let v4 = Host4 (ip "198.51.100.7")
+      v6 = Host6 (0x20010db8, 0, 0, 1)
+      conf dests = ExitTestInitiatorConfig
+        { eticfGetNetworkState = return emptyNetworkState
+        , eticfWithCookie = \_ _ _ _ io -> io (Cookie "")
+        , eticfWithExitMapping = \_ _ _ io -> io ""
+        , eticfConcClientLimit = 10
+        , eticfSocksServer = SockAddrInet 9050 0
+        , eticfTestDestinations = dests }
+      both = conf [(v4, [Port 80, Port 443]), (v6, [Port 80, Port 443])]
+      utc = posixSecondsToUTCTime
+      policy6 = PortPolicy Accept [(Port 443, Port 443)]
+      -- ridA exits to port 443 over IPv6, too; ridB doesn't, and is out of
+      -- date but still running; ridC does to IPv6 only
+      change f = M.adjust (\r -> r { rtrDescriptor = f `fmap` rtrDescriptor r })
+      routers = change (withIPv6 [] policy6) ridA .
+                change (withIPv6 [] policy6 . (\d -> d { descExitPolicy =
+                          [Rule Reject 0 0 0 65535] })) ridC .
+                M.adjust (\r -> r { rtrTestResults = Nothing }) ridA $
+                nsRouters networkState
+      schedule c = testsToSchedule c . M.assocs
+  [(ridA, IPv4), (ridA, IPv6), (ridB, IPv4), (ridC, IPv6)]
+    @=? schedule both routers
+  [(ridA, IPv4), (ridB, IPv4)] @=? schedule (conf [(v4, [Port 80])]) routers
+  [] @=? schedule (conf [(v6, [Port 80])]) routers
+  -- a test over one doesn't count for the other
+  let tested = M.adjust (\r -> r { rtrTestResults6 = Just $
+                 TestResults (utc now) (M.singleton (1, 2, 3, 4) (utc now)) })
+                 ridA routers
+  [(ridA, IPv4), (ridB, IPv4), (ridC, IPv6)] @=? schedule both tested
+  -- each runs against its own address, on the ports the policy permits
+  let next c q = fmap (\(rid, host, ports, _, _) -> (rid, host, ports)) $
+        testsToExecute c routers (foldr (\t q' -> snd (Q.enqueue t q')) Q.empty
+                                        (reverse q))
+  Just (ridA, v4, [Port 80, Port 443]) @=? next both [(ridA, IPv4)]
+  Just (ridA, v6, [Port 443]) @=? next both [(ridB, IPv6), (ridA, IPv6)]
+  -- tests queued before the address was taken out of the config
+  Nothing @=? next (conf [(v4, [Port 80])]) [(ridA, IPv6)]
+
 
 -- | Connecting through a SOCKS5 server, played by the other end of a socket
 -- pair: what we send it, and what we make of its replies.

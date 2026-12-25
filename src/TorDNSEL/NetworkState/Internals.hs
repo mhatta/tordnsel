@@ -40,6 +40,7 @@ module TorDNSEL.NetworkState.Internals (
   , controlConnMV
   , withExitMapping
   , exitMappingName
+  , exitMappingTarget
 
   -- * Exit tests
   , initExitTestServerConfig
@@ -90,7 +91,7 @@ import Data.Set (Set)
 import Data.Time (UTCTime, getCurrentTime, diffUTCTime)
 import Data.Time.Clock.POSIX
   (POSIXTime, posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
-import Network.Socket (HostAddress, SockAddr, Socket, socketToHandle)
+import Network.Socket (SockAddr, Socket, socketToHandle)
 import System.IO (Handle, IOMode(ReadWriteMode))
 import System.IO.Unsafe (unsafePerformIO)
 import System.Timeout (timeout)
@@ -98,7 +99,8 @@ import System.Timeout (timeout)
 import TorDNSEL.Control.Concurrent.Link
 import TorDNSEL.Control.Concurrent.Util
 import TorDNSEL.AddressPattern
-  (AddressPattern, HostAddressAny(..), matchesAny, isIPv6Pattern)
+  ( AddressPattern, HostAddressAny(..), IPVersion(..), ipVersion
+  , matchesAny, showHostAddress )
 import TorDNSEL.Directory
 import TorDNSEL.ExitList (NamedLists, withListHits)
 import TorDNSEL.ExitTest.Initiator
@@ -157,15 +159,14 @@ data ExitTestConfig = ExitTestConfig
     etcfGetRandBytes    :: !(Int -> IO ByteString),
     -- | Where Tor is listening for SOCKS connections.
     etcfTorSocksAddr    :: !SockAddr,
-    -- | The IP address to which we make exit test connections through Tor.
-    etcfTestAddress     :: !HostAddress,
-    -- | The ports to which we make exit test connections through Tor.
-    etcfTestPorts       :: ![Port] }
+    -- | The IP addresses and ports to which we make exit test connections
+    -- through Tor: at most one IPv4 and one IPv6 address.
+    etcfTestDestinations :: ![(HostAddressAny, [Port])] }
 
 instance Eq ExitTestConfig where
   x == y = all (\(===) -> x === y)
     [ eq etcfListeners, eq etcfConcClientLimit, eq etcfTorSocksAddr
-    , eq etcfTestAddress, eq etcfTestPorts ]
+    , eq etcfTestDestinations ]
     where
       eq :: Eq b => (a -> b) -> a -> a -> Bool
       eq = on (==)
@@ -182,7 +183,7 @@ data ExitTestState = ExitTestState
   { storageManager    :: !StorageManager
   , exitTestServer    :: !ExitTestServer
   , exitTestInitiator :: !ExitTestInitiator
-  , cookies           :: !(Map Cookie (RouterID, UTCTime, Port)) }
+  , cookies           :: !(Map Cookie (RouterID, UTCTime, IPVersion, Port)) }
 
 -- | An internal type for messages sent to the network state manager.
 data ManagerMessage
@@ -191,11 +192,11 @@ data ManagerMessage
   -- | A new consensus listing every router that is currently in the network.
   | NewConsensus [RouterStatus]
   -- | Map a new cookie to an exit node identifier, descriptor published time,
-  -- and port.
-  | MapCookie Cookie RouterID UTCTime Port
+  -- and the version of IP and port used in the test.
+  | MapCookie Cookie RouterID UTCTime IPVersion Port
   | UnmapCookie Cookie -- ^ Remove a cookie to exit node identity mapping.
   -- | We've received a cookie from an incoming exit test connection.
-  | NewExitAddress UTCTime Cookie HostAddress
+  | NewExitAddress UTCTime Cookie HostAddressAny
   -- | Reconfigure the network state manager.
   | Reconfigure (NetworkStateManagerConfig -> NetworkStateManagerConfig) (IO ())
   | Terminate ExitReason -- ^ Terminate the network state manager gracefully.
@@ -301,12 +302,12 @@ handleMessage _net conf (NewConsensus rss) = do
                               (storageManager testState)
   return conf
 
-handleMessage _net conf (MapCookie cookie rid published port) = do
+handleMessage _net conf (MapCookie cookie rid published version port) = do
   mbTestState <- gets exitTestState
   case mbTestState of
     Just testState -> modify' $ \s ->
       s { exitTestState = Just $! testState { cookies =
-            M.insert cookie (rid, published, port) (cookies testState) } }
+            M.insert cookie (rid, published, version, port) (cookies testState) } }
     Nothing -> log Debug "Ignoring request to map a cookie for router " rid
                          " since exit tests are disabled."
   return conf
@@ -324,53 +325,66 @@ handleMessage _net conf (UnmapCookie cookie) = do
 handleMessage _net conf (NewExitAddress tested cookie address) = do
   mbTestState <- gets exitTestState
   case mbTestState of
-    Nothing -> log Info "Ignoring exit test request from " (inet_htoa address)
+    Nothing -> log Info "Ignoring exit test request from " (showHostAddress address)
                         " since exit tests are disabled."
     Just testState ->
       case takeCookie cookie (cookies testState) of
         (Nothing, _) -> log Info "Received unrecognized (or already used) \
-                                 \cookie from " (inet_htoa address)
+                                 \cookie from " (showHostAddress address)
                                  "; discarding."
-        (Just (rid,published,port), cookies') -> do
+        (Just (rid,published,version,port), cookies') -> do
           modify' $ \s -> s { exitTestState = Just $! testState
                                                  { cookies = cookies' } }
           ns <- gets networkState
           let mbRouter = M.lookup rid (nsRouters ns)
           case mbRouter of
+            -- Connections to our IPv6 address only come from IPv6 addresses,
+            -- and likewise for IPv4: someone passed the cookie on.
+            _ | version /= ipVersion address ->
+              log Info "Exit test through router " rid " port " port
+                       " over " (show version) " accepted from "
+                       (showHostAddress address) "; ignoring it."
             Nothing -> log Info "Received cookie for unrecognized router " rid
                                 "; discarding."
             Just _
-             | ignoredAddress conf (Host4 address) ->
+             | ignoredAddress conf address ->
               log Info "Exit test through router " rid " port " port
-                       " accepted from " (inet_htoa address) ", which \
+                       " accepted from " (showHostAddress address) ", which \
                        \ExitTestIgnoreAddress excludes; ignoring it."
-            Just router
-             | not (acceptTestedAddress router address) ->
+            Just router -> case address of
+              Host4 a -> record testState rid published port ns router a
+              Host6 a -> record testState rid published port ns router a
+  return conf
+  where
+    record :: ExitIP a => ExitTestState -> RouterID -> UTCTime -> Port
+           -> NetworkState -> Router -> a -> StateT ManagerState IO ()
+    record testState rid published port ns router a
+             | not (acceptTestedAddress router a) =
               log Info "Exit test through router " rid " port " port
-                       " accepted from " (inet_htoa address) ", but the router \
+                       " accepted from " (showHostAddress address) ", but the router \
                        \already has " maxTestedAddresses " tested exit \
                        \addresses; ignoring this one."
-             | not (roomAtAddress ns rid address) ->
+             | not (roomAtAddress ns rid a) =
               log Warn "Exit test through router " rid " port " port
-                       " accepted from " (inet_htoa address) ", but "
+                       " accepted from " (showHostAddress address) ", but "
                        maxRoutersPerTestedAddress " routers already exit \
                        \from that address; ignoring this one."
-             | otherwise -> do
+             | otherwise = do
               log Info "Exit test through router " rid " port " port
-                      " accepted from " (inet_htoa address) '.'
+                      " accepted from " (showHostAddress address) '.'
               (router',networkState') <- gets $ newExitAddress tested published
-                                               router rid address . networkState
+                                               router rid a . networkState
               modifyNetworkState networkState'
 
-              when ((M.member address . tstAddresses) `fmap`
-                    rtrTestResults router == Just False) $
+              when ((M.member a . tstAddresses) `fmap`
+                    testResults router == Just False) $
                 -- If we haven't seen this address before, test through this
                 -- router again in case the router is rotating exit addresses.
-                liftIO $ scheduleNextExitTest rid (exitTestInitiator testState)
+                liftIO $ scheduleNextExitTest rid (ipVersion address)
+                                              (exitTestInitiator testState)
 
               liftIO $ storeNewExitAddress rid router' (nsRouters networkState')
                                            (storageManager testState)
-  return conf
 
 handleMessage net conf (Reconfigure reconf signal)
   | conf == newConf = liftIO signal >> return newConf
@@ -403,17 +417,20 @@ handleMessage net conf (Reconfigure reconf signal)
               flip reconfigureExitTestInitiator (exitTestInitiator testState) $
                 \c -> c { eticfConcClientLimit = etcfConcClientLimit testConf
                         , eticfSocksServer = etcfTorSocksAddr testConf
-                        , eticfTestAddress = etcfTestAddress testConf
-                        , eticfTestPorts = etcfTestPorts testConf }
+                        , eticfTestDestinations = etcfTestDestinations testConf }
               flip reconfigureExitTestServer (exitTestServer testState) $ \c ->
                 c { etscfConcClientLimit = etcfConcClientLimit testConf
                   , etscfListenAddrs = M.keysSet $ etcfListeners testConf }
               reconfigureStorageManager
                 (\c -> c { stcfStateDir = nsmcfStateDir newConf })
                 (storageManager testState)
+              -- there may be routers to test at a new address
+              when (fmap etcfTestDestinations (nsmcfExitTestConfig conf) /=
+                    Just (etcfTestDestinations testConf)) $
+                notifyNewDirInfo (M.assocs . nsRouters $ networkState s)
+                                 (exitTestInitiator testState)
           | otherwise -> terminateExitTests testState
       when (nsmcfExitTestIgnore conf /= nsmcfExitTestIgnore newConf) $ do
-        warnIPv6Ignores newConf
         ns <- gets networkState
         let ns' = forgetTestedAddresses (ignoredAddress newConf) ns
         when (testedAddresses ns' /= testedAddresses ns) $ do
@@ -513,15 +530,15 @@ handleMessage net conf (Exit tid reason) = get >>= handleExit where
           | otherwise -> return conf
 
 -- | Register a mapping from cookie to router identifier, descriptor published
--- time and port, passing the cookie to the given 'IO' action. The cookie is
+-- time, version of IP and port, passing the cookie to the given 'IO' action. The cookie is
 -- guaranteed to be released when the action terminates.
 withCookie :: NetworkStateManager -> (Int -> IO ByteString) -> RouterID
-           -> UTCTime -> Port -> (Cookie -> IO a) -> IO a
-withCookie (NetworkStateManager send _) getRandBytes rid published port =
+           -> UTCTime -> IPVersion -> Port -> (Cookie -> IO a) -> IO a
+withCookie (NetworkStateManager send _) getRandBytes rid published version port =
   E.bracket addNewCookie (send . UnmapCookie) where
     addNewCookie = do
       cookie <- newCookie getRandBytes
-      send $ MapCookie cookie rid published port
+      send $ MapCookie cookie rid published version port
       return cookie
 
 -- | Lookup a list of routers in the network state.
@@ -567,19 +584,35 @@ exitMappingName cookie =
 -- the action (which connects to it through the SOCKS port), and remove the
 -- mapping afterwards. Throw a 'TorControlError' if no controller connection is
 -- available or Tor refuses the mapping.
-withExitMapping :: HostAddress -> RouterID -> Cookie -> (ByteString -> IO a)
+--
+-- For an IPv6 address, the target is @[testAddr].FINGERPRINT.exit@. Tor takes
+-- the brackets and colons in it for a mistake, both when we add the mapping
+-- and when it uses it, unless @AllowNonRFC953Hostnames@ is on; so turn that on
+-- for as long as we're connected. (It would otherwise keep Tor's clients from
+-- asking exits to resolve names with such characters.) Setting it each time
+-- keeps us going if Tor has reloaded its configuration meanwhile.
+withExitMapping :: HostAddressAny -> RouterID -> Cookie -> (ByteString -> IO a)
                 -> IO a
 withExitMapping testAddr rid cookie io = do
   mbConn <- readMVar controlConnMV
   conn <- maybe (E.throwIO ConnectionClosed) return mbConn
+  when (ipVersion testAddr == IPv6) $
+    setConfWithRollback allowNonRFC953Hostnames (Just True) conn
   E.bracket_ (mapAddress [(name, target)] conn)
              (unmapAddress [name] conn
                 `E.catch` \(_ :: TorControlError) -> return ())
              (io name)
   where
     name = exitMappingName cookie
-    target = B.concat [ B.pack (inet_htoa testAddr), B.pack "."
-                      , encodeBase16RouterID rid, B.pack ".exit" ]
+    target = exitMappingTarget testAddr rid
+
+-- | The address to map 'exitMappingName' to.
+exitMappingTarget :: HostAddressAny -> RouterID -> ByteString
+exitMappingTarget testAddr rid =
+  B.concat [ B.pack host, B.pack ".", encodeBase16RouterID rid, B.pack ".exit" ]
+  where host = case testAddr of
+          Host4 _ -> showHostAddress testAddr
+          Host6 _ -> "[" ++ showHostAddress testAddr ++ "]"
 
 -- | Attempt to start the Tor controller, given a delay in seconds to wait
 -- before trying again if starting it fails. If starting the controller fails,
@@ -678,8 +711,7 @@ initExitTestInitiatorConfig net conf = ExitTestInitiatorConfig
   , eticfWithExitMapping = withExitMapping
   , eticfConcClientLimit = etcfConcClientLimit conf
   , eticfSocksServer = etcfTorSocksAddr conf
-  , eticfTestAddress = etcfTestAddress conf
-  , eticfTestPorts = etcfTestPorts conf }
+  , eticfTestDestinations = etcfTestDestinations conf }
 
 -- | Enable exit testing by starting the storage manager, merging exit addresses
 -- from the store into the current network state, starting the exit test server,
@@ -690,7 +722,6 @@ initializeExitTests
 initializeExitTests net nsmConf conf = do
   let stateDir = nsmcfStateDir nsmConf
   log Info "Initializing exit tests."
-  warnIPv6Ignores nsmConf
   storage <- liftIO . startStorageManager $ StorageConfig stateDir
   exitAddrs <- liftIO $ readExitAddressesFromStorage storage
   now <- liftIO getCurrentTime
@@ -706,15 +737,6 @@ initializeExitTests net nsmConf conf = do
   let newTestState = ExitTestState storage testServer testInitiator M.empty
   modify' $ \s -> s { exitTestState = Just $! newTestState }
   return testInitiator
-
--- | Exit tests are made over IPv4 only, so IPv6 networks in
--- ExitTestIgnoreAddress have no effect yet. Say so rather than let the
--- operator believe otherwise.
-warnIPv6Ignores :: NetworkStateManagerConfig -> StateT ManagerState IO ()
-warnIPv6Ignores conf =
-  when (any isIPv6Pattern (nsmcfExitTestIgnore conf)) $
-    log Warn "ExitTestIgnoreAddress gives IPv6 addresses, but exit tests are \
-             \made over IPv4 only; they have no effect."
 
 -- | Terminate all the threads enabling and supporting exit tests.
 terminateExitTests :: ExitTestState -> StateT ManagerState IO ()

@@ -125,6 +125,8 @@ jobs:
       - name: Run
         run: |
           export PATH=$RUNNER_TEMP/venv/bin:$PATH
+          # for testing exits over IPv6; the loopback interface is enough
+          sudo sysctl -w net.ipv6.conf.lo.disable_ipv6=0 || true
           SUDO=sudo KEEP=1 TMPDIR=$RUNNER_TEMP \
             tests/integration/run.sh chutney dist/build/tordnsel/tordnsel
       - name: Keep the logs

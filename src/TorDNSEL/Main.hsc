@@ -91,7 +91,7 @@ import System.IO
   , IOMode(AppendMode) )
 import System.IO.Error (isPermissionError)
 import Network.Socket
-  (Socket, SockAddr(SockAddrInet), shutdown, ShutdownCmd(ShutdownSend))
+  (Socket, SockAddr, shutdown, ShutdownCmd(ShutdownSend))
 
 import qualified Network.Socket.ByteString as NSB
 import System.Exit (ExitCode(ExitSuccess, ExitFailure), exitWith)
@@ -164,7 +164,7 @@ reservedFileDesc conf = ourselves + stats + dns + web + testListeners
         | otherwise = len (cfHTTPListenAddress conf) +
                       fromIntegral maxWebHandlers
     testListeners =
-      maybe 0 (len . snd . tcfTestListenAddress) (cfTestConfig conf)
+      maybe 0 (len . testListenSockAddrs) (cfTestConfig conf)
     len = toInteger . length
 
 -- | How many exit tests, and how many connections to our exit test listeners,
@@ -340,9 +340,7 @@ main = do
   testListeners <- case cfTestConfig conf of
     Nothing -> return M.empty
     Just testConf ->
-      fmap M.fromList . forM (snd $ tcfTestListenAddress testConf) $ \port -> do
-        let sockAddr = SockAddrInet (fromIntegral port)
-                                   (htonl . fst $ tcfTestListenAddress testConf)
+      fmap M.fromList . forM (testListenSockAddrs testConf) $ \sockAddr -> do
         log Notice "Opening exit test listener on " sockAddr '.'
         sock <- catchIO
          (bindListeningTCPSocket sockAddr)
@@ -629,8 +627,7 @@ mkExitTestConfig static testListeners conf testConf =
     , etcfConcClientLimit = testClientLimit (availableFileDesc static) conf
     , etcfGetRandBytes = randBytes $ randomHandle static
     , etcfTorSocksAddr = cfTorSocksAddress conf
-    , etcfTestAddress = fst $ tcfTestDestinationAddress testConf
-    , etcfTestPorts = snd $ tcfTestDestinationAddress testConf }
+    , etcfTestDestinations = tcfTestDestinationAddress testConf }
 
 -- | Start the logger thread, resetting the log target or disabling logging if
 -- necessary.
@@ -720,10 +717,8 @@ reconfigureListenersAndNetworkStateManager static conf errorRespond = do
     updateListeners s =
       case cfTestConfig conf of
         Just testConf ->
-          let addr = htonl . fst $ tcfTestListenAddress testConf
-              newListeners = M.fromList $
-                map (\port -> (SockAddrInet (fromIntegral port) addr, Nothing))
-                    (snd $ tcfTestListenAddress testConf)
+          let newListeners = M.fromList
+                [ (addr, Nothing) | addr <- testListenSockAddrs testConf ]
           in ( Just newListeners
              , M.intersection (exitTestListeners s) newListeners
                  `M.union` newListeners )

@@ -66,6 +66,7 @@ module TorDNSEL.TorControl.Internals (
   , mapAddress
   , unmapAddress
   , getConf'
+  , parseConfReply
   , setConf'
   , resetConf'
   , setConf''
@@ -84,6 +85,7 @@ module TorDNSEL.TorControl.Internals (
   , setConfWithRollback
   , fetchUselessDescriptors
   , fetchDirInfoEarly
+  , allowNonRFC953Hostnames
   , boolVar
 
   -- * Asynchronous events
@@ -152,7 +154,7 @@ import Data.Bits (xor, (.|.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as B
 import Data.ByteString (ByteString)
-import Data.Char (isSpace, isAlphaNum, isDigit, isAlpha, toLower)
+import Data.Char (isSpace, isAlphaNum, isDigit, toLower)
 import Data.List (find)
 import qualified Data.Map as M
 import Data.Maybe
@@ -602,16 +604,20 @@ getConf' :: [ByteString] -> Connection' -> IO [(ByteString, Maybe ByteString)]
 getConf' keys conn = do
   rs@(r:_) <- sendCommand' command False Nothing conn
   throwIfNotPositive command r
-  either (protocolError command) return (mapM (parseText . repText) rs)
-  where
-    command = Command (B.pack "getconf") keys []
-    parseText text
-      | B.null eq = return (key, Nothing)
-      | eq == (B.pack "=") = return (key, Just val)
-      | otherwise = throwError $ cat "Malformed GETCONF reply "
-                                     (esc maxTextLen text) '.'
-      where (key,(eq,val)) = B.splitAt 1 `second` B.span isAlpha text
-            maxTextLen = 128
+  either (protocolError command) return (mapM (parseConfReply . repText) rs)
+  where command = Command (B.pack "getconf") keys []
+
+-- | Parse a line of the reply to GETCONF: an option's name, and its value
+-- unless it's unset.
+parseConfReply
+  :: MonadError ShowS m => ByteString -> m (ByteString, Maybe ByteString)
+parseConfReply text
+  | B.null eq = return (key, Nothing)
+  | eq == (B.pack "=") = return (key, Just val)
+  | otherwise = throwError $ cat "Malformed GETCONF reply "
+                                 (esc maxTextLen text) '.'
+  where (key,(eq,val)) = B.splitAt 1 `second` B.span isAlphaNum text
+        maxTextLen = 128
 
 -- | Send a SETCONF command with a set of key-value pairs. Throw a
 -- 'TorControlError' if the reply code indicates failure.
@@ -752,6 +758,10 @@ fetchUselessDescriptors = boolVar (B.pack "fetchuselessdescriptors")
 -- authorities.
 fetchDirInfoEarly :: ConfVar Bool Bool
 fetchDirInfoEarly = boolVar (B.pack "fetchdirinfoearly")
+
+-- | Lets addresses that aren't valid host names through.
+allowNonRFC953Hostnames :: ConfVar Bool Bool
+allowNonRFC953Hostnames = boolVar (B.pack "allownonrfc953hostnames")
 
 -- | Given the name of a boolean conf variable, return the corresponding
 -- 'ConfVar'.

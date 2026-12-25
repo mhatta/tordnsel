@@ -35,12 +35,14 @@ import qualified Data.Set as S
 import Data.Set (Set)
 import Data.Time (UTCTime, getCurrentTime)
 import Network.Socket
-  ( HostAddress, Socket, SockAddr(SockAddrInet), accept, getSocketName
-  , socketToHandle )
+  (Socket, SockAddr, accept, getSocketName, socketToHandle)
 import System.IO (hClose, IOMode(ReadWriteMode))
 import System.IO.Error (isEOFError)
 import System.Timeout
 
+import TorDNSEL.AddressPattern
+  (HostAddressAny, hostAddressOf, showHostAddress)
+import TorDNSEL.ConnLimit
 import TorDNSEL.Control.Concurrent.Link
 import TorDNSEL.Control.Concurrent.Util
 import TorDNSEL.ExitTest.Request
@@ -56,7 +58,8 @@ instance Thread ExitTestServer where
 -- | The exit test server configuration.
 data ExitTestServerConfig = ExitTestServerConfig
   { -- | Notify the network state manager of a received exit test request.
-    etscfNotifyNewExitAddress :: !(UTCTime -> Cookie -> HostAddress -> IO ()),
+    etscfNotifyNewExitAddress :: !(UTCTime -> Cookie -> HostAddressAny ->
+                                   IO ()),
     -- | The maximum number of exit test clients to serve concurrently.
     etscfConcClientLimit      :: !Integer,
     -- | The addresses on which the server should listen for connections.
@@ -70,9 +73,9 @@ instance Eq ExitTestServerConfig where
 data ServerState = ServerState
   { serverChan      :: !(MsgChan ServerMessage)
   , handlerSem      :: !QSemN
-  , handlers        :: !(Map ThreadId HostAddress)
-    -- | How many handlers are serving each client address.
-  , perClient       :: !(Map HostAddress Int)
+  , handlers        :: !(Map ThreadId SockAddr)
+    -- | How many handlers are serving each client network.
+  , perClient       :: !ConnCounts
   , listenerThreads :: !(Map ThreadId Listener)
   , deadListeners   :: !(Set ThreadId) }
 
@@ -93,7 +96,7 @@ data SocketOwner
 
 -- | An internal type for messages sent to the exit test server.
 data ServerMessage
-  = NewClient Socket HostAddress -- ^ A new client accepted by a listener.
+  = NewClient Socket SockAddr -- ^ A new client accepted by a listener.
   -- | Reconfigure the exit test server.
   | Reconfigure (ExitTestServerConfig -> ExitTestServerConfig) (IO ())
   | Terminate ExitReason -- ^ Terminate the exit test server gracefully.
@@ -124,38 +127,30 @@ startExitTestServer socks initConf = do
 
     let initConf' = initConf { etscfListenAddrs =
                                  S.fromList $ map (listenAddr . snd) listeners }
-        initState = ServerState chan sem M.empty M.empty (M.fromList listeners)
+        initState = ServerState chan sem M.empty emptyConnCounts (M.fromList listeners)
                                 S.empty
     fix (\loop (!conf,!s) -> readMsgChan chan >>= handleMessage conf s >>= loop)
         (initConf', initState)
 
   return $ ExitTestServer (writeMsgChan chan) tid
 
--- | How many exit test connections one address may have open at once. A host
--- may run several exits, each tested on several ports at once.
-maxTestClientsPerAddress :: Int
-maxTestClientsPerAddress = 16
+-- | How many exit test connections one client network, an IPv4 \/24 or an
+-- IPv6 \/56, may have open at once; wider networks may have a few times as
+-- many (see "TorDNSEL.ConnLimit"). A host or its neighbours may run several
+-- exits, each tested on several ports at once.
+maxTestClientsPerNetwork :: Int
+maxTestClientsPerNetwork = 32
 
 -- | Start a listener thread, returning its 'ThreadId'.
-startListenerThread :: (Socket -> HostAddress -> IO ()) -> QSemN -> SocketOwner
+startListenerThread :: (Socket -> SockAddr -> IO ()) -> QSemN -> SocketOwner
                     -> Socket -> SockAddr -> IO ThreadId
 startListenerThread notifyServerNewClient sem owner listener addr =
   forkLinkIO $ E.mask $ \restore -> finallyCloseSocket . forever $ do
     waitQSemN sem 1
     (client,peer) <- restore (accept listener)
       `E.catch` \(e :: E.SomeException) -> signalQSemN sem 1 >> E.throwIO e
-    case peer of
-      SockAddrInet _ clientAddr -> do
-        let clientAddr' = ntohl clientAddr
-        log Debug "Accepted exit test client from " (inet_htoa clientAddr') '.'
-        notifyServerNewClient client clientAddr'
-      -- Our listeners are IPv4 sockets, so this shouldn't happen; if it
-      -- does, don't let it leak the client's socket and its handler slot,
-      -- or kill the listener.
-      _ -> do
-        log Warn "Bug: An exit test client connected from a non-IPv4 \
-                 \address, " peer "; closing it."
-        closeSocket client `E.finally` signalQSemN sem 1
+    log Debug "Accepted exit test client from " peer '.'
+    notifyServerNewClient client peer
   where
     finallyCloseSocket = case owner of
       ExitTestServerOwned -> flip E.finally $ do
@@ -192,16 +187,28 @@ reopenSocketIfClosed addr mbSock = MaybeT $ do
 -- current config and state.
 handleMessage :: ExitTestServerConfig -> ServerState -> ServerMessage
               -> IO (ExitTestServerConfig, ServerState)
-handleMessage conf s (NewClient sock addr)
-  -- Anyone can connect here. One host may not take all the handlers, which
-  -- would stop our exit tests (the exits connecting to us).
-  | M.findWithDefault 0 addr (perClient s) >= maxTestClientsPerAddress = do
-      log Debug "Exit test client " (inet_htoa addr)
-                " has too many connections; closing."
-      closeSocket sock `E.finally` signalQSemN (handlerSem s) 1
-      return (conf, s)
-  | otherwise = do
-  tid <- forkLinkIO . (`E.finally` signalQSemN (handlerSem s) 1) .
+handleMessage conf s (NewClient sock peer) =
+  case (hostAddressOf peer, reserveConn maxTestClientsPerNetwork peer (perClient s)) of
+    -- Our listeners are IP sockets, so this shouldn't happen; if it does,
+    -- don't let it leak the client's socket and its handler slot.
+    (Nothing, _) -> do
+      log Warn "Bug: An exit test client connected from " peer "; closing it."
+      dropClient
+    -- Anyone can connect here. One network may not take all the handlers,
+    -- which would stop our exit tests (the exits connecting to us).
+    (_, Nothing) -> do
+      log Debug "Exit test client " peer " has too many connections; closing."
+      dropClient
+    (Just addr, Just perClient') -> do
+      tid <- handleClient addr
+      return (conf, s { handlers = M.insert tid peer (handlers s)
+                      , perClient = perClient' })
+  where
+  dropClient = do
+    closeSocket sock `E.finally` signalQSemN (handlerSem s) 1
+    return (conf, s)
+  handleClient addr =
+   forkLinkIO . (`E.finally` signalQSemN (handlerSem s) 1) .
     E.bracket (socketToHandle sock ReadWriteMode) hClose $ \client -> do
       -- Anyone can connect here: whatever goes wrong with a request (short of
       -- an asynchronous exception) concerns that request only.
@@ -214,7 +221,7 @@ handleMessage conf s (NewClient sock addr)
             B.hPut client $ B.pack "HTTP/1.0 204 No Content\r\n\
                                    \Connection: close\r\n\r\n"
           _ -> do
-            log Debug "Received invalid HTTP request from " (inet_htoa addr)
+            log Debug "Received invalid HTTP request from " (showHostAddress addr)
                       "; discarding."
             B.hPut client $ B.pack "HTTP/1.0 400 Bad Request\r\n\
                                    \Connection: close\r\n\r\n"
@@ -223,16 +230,13 @@ handleMessage conf s (NewClient sock addr)
           let msg | Just e' <- E.fromException e, isEOFError e'
                   = "Connection closed by other side"
                   | otherwise = show e
-          log Debug "Error reading HTTP request from " (inet_htoa addr) ": "
+          log Debug "Error reading HTTP request from " (showHostAddress addr) ": "
                     msg
-        Nothing -> log Debug "Reading HTTP request from " (inet_htoa addr)
+        Nothing -> log Debug "Reading HTTP request from " (showHostAddress addr)
                              " timed out."
         _ -> return ()
-  return (conf, s { handlers = M.insert tid addr (handlers s)
-                  , perClient = M.insertWith (+) addr 1 (perClient s) })
-  where
-    -- An exit sends its test request as soon as it has connected.
-    readTimeout = 15 * 10^6
+  -- An exit sends its test request as soon as it has connected.
+  readTimeout = 15 * 10^6
 
 handleMessage conf s (Reconfigure reconf signal) = do
   when (conf /= newConf) $
@@ -286,9 +290,7 @@ handleMessage conf s (Exit tid reason)
                                    \abnormally: " reason
         NormalExit     -> return ()
     return (conf, s { handlers = M.delete tid (handlers s)
-                    , perClient = M.update (\n -> if n <= 1 then Nothing
-                                                          else Just (n - 1))
-                                           addr (perClient s) })
+                    , perClient = releaseConn addr (perClient s) })
   | tid `S.member` deadListeners s =
     return (conf, s { deadListeners = S.delete tid (deadListeners s) })
   | Just (Listener addr sock owner) <- tid `M.lookup` listenerThreads s = do

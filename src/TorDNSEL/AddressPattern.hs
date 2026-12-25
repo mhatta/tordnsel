@@ -17,12 +17,15 @@
 module TorDNSEL.AddressPattern (
     AddressPattern(..)
   , net6
-  , isIPv6Pattern
   , parseAddressPatterns
   , matchesAny
   , maskAddress6
   , hostAddressOf
   , HostAddressAny(..)
+  , showHostAddress
+  , IPVersion(..)
+  , ipVersion
+  , toSockAddr
   ) where
 
 import Control.Monad.Except (MonadError(throwError))
@@ -47,11 +50,6 @@ data AddressPattern
 net6 :: HostAddress6 -> Int -> AddressPattern
 net6 a n = Net6 (maskAddress6 n a) n
 
--- | Is this an IPv6 pattern?
-isIPv6Pattern :: AddressPattern -> Bool
-isIPv6Pattern (Net6 _ _) = True
-isIPv6Pattern _          = False
-
 -- | Keep the first @n@ bits of an IPv6 address, clearing the rest.
 maskAddress6 :: Int -> HostAddress6 -> HostAddress6
 maskAddress6 n (a, b, c, d) = (m 0 a, m 1 b, m 2 c, m 3 d)
@@ -65,6 +63,25 @@ maskAddress6 n (a, b, c, d) = (m 0 a, m 1 b, m 2 c, m 3 d)
 data HostAddressAny = Host4 !HostAddress | Host6 !HostAddress6
   deriving (Eq, Ord, Show)
 
+-- | The address as text.
+showHostAddress :: HostAddressAny -> String
+showHostAddress (Host4 a) = inet_htoa a
+showHostAddress (Host6 a) = inet_htoa6 a
+
+-- | The version of IP an address belongs to.
+data IPVersion = IPv4 | IPv6
+  deriving (Eq, Ord, Show)
+
+ipVersion :: HostAddressAny -> IPVersion
+ipVersion (Host4 _) = IPv4
+ipVersion (Host6 _) = IPv6
+
+-- | The socket address of a port at an address.
+toSockAddr :: HostAddressAny -> Port -> SockAddr
+toSockAddr (Host4 a) (Port p) = SockAddrInet (fromIntegral p) (htonl a)
+toSockAddr (Host6 a) (Port p) = SockAddrInet6 (fromIntegral p) 0 a 0
+
+-- | The host part of a socket address, if it has one ('HostAddressAny').
 hostAddressOf :: SockAddr -> Maybe HostAddressAny
 hostAddressOf (SockAddrInet _ a)                      = Just (Host4 (ntohl a))
 hostAddressOf (SockAddrInet6 _ _ (0, 0, 0xffff, a) _) = Just (Host4 a)

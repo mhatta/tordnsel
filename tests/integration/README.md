@@ -6,7 +6,9 @@ addresses, one client), runs TorDNSEL against the client with active exit
 testing, and checks the DNS and HTTP answers, including that an exit whose
 traffic leaves from an address other than the advertised one is found by
 active testing. The exits also advertise IPv6 addresses, for checking the IPv6
-answers; nothing uses those addresses, so the host needs no IPv6.
+answers. If the host has IPv6, even if only on the loopback interface, one exit
+is tested over IPv6 as well; otherwise those checks are skipped, and the script
+says so (`REQUIRE_IPV6=1` makes it fail instead).
 
 ```sh
 git clone https://gitlab.torproject.org/tpo/core/chutney.git
@@ -48,7 +50,8 @@ With a build made by `runhaskell Setup.hs build`, the binary is
 
 ## Notes
 
-- Root is needed to add 10.200.0.{1,11,12,13,99} to the loopback interface.
+- Root is needed to add 10.200.0.{1,11,12,13,99}, and with IPv6
+  2001:db8::{1,99}, to the loopback interface.
   Run as a normal user with `SUDO=sudo` to use sudo for just that step.
 - The script uses ports 5000-5007, 7000-7003, 8000-8007, 9000-9007, 15353 and
   18080 on the loopback interface.

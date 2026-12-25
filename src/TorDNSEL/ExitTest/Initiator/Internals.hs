@@ -24,6 +24,7 @@ module TorDNSEL.ExitTest.Initiator.Internals (
   , ExitTestInitiatorConfig(..)
   , InitiatorState(..)
   , TestStatus(..)
+  , ExitTest
   , startExitTestInitiator
   , handleMessage
   , notifyNewDirInfo
@@ -70,15 +71,18 @@ import qualified Data.Set as Set
 import Data.Set (Set)
 import Data.Time (UTCTime, NominalDiffTime, getCurrentTime, addUTCTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
-import Network.Socket (HostAddress, SockAddr, socketToHandle)
+import Network.Socket (SockAddr, socketToHandle)
 import System.IO (hClose, IOMode(ReadWriteMode))
 import System.Timeout
 
+import TorDNSEL.AddressPattern
+  (HostAddressAny(..), IPVersion, ipVersion, showHostAddress)
 import TorDNSEL.Control.Concurrent.Link
 import TorDNSEL.Control.Concurrent.Util
 import TorDNSEL.Directory
 import qualified TorDNSEL.DistinctQueue as Q
 import TorDNSEL.DistinctQueue (DistinctQueue)
+import TorDNSEL.ExitList (Destination6(..), descriptorAcceptsDestination6)
 import TorDNSEL.ExitTest.Request
 import TorDNSEL.Log
 import TorDNSEL.NetworkState.Types
@@ -99,8 +103,8 @@ instance Thread ExitTestInitiator where
 data InitiatorMessage
   -- | Use new directory information to schedule exit tests.
   = NewDirInfo [(RouterID, Router)]
-  -- | Place a router at the front of the exit test queue.
-  | ScheduleNextExitTest RouterID
+  -- | Place a test at the front of the exit test queue.
+  | ScheduleNextExitTest ExitTest
   -- | Reconfigure the exit test initiator.
   | Reconfigure (ExitTestInitiatorConfig -> ExitTestInitiatorConfig) (IO ())
   | Terminate ExitReason -- ^ Terminate the exit test initiator gracefully.
@@ -112,35 +116,39 @@ data ExitTestInitiatorConfig = ExitTestInitiatorConfig
   { -- | An action for fetching the current network state.
     eticfGetNetworkState :: !(IO NetworkState),
     -- | A safe wrapper for allocating an exit test cookie.
-    eticfWithCookie      :: !(forall a. RouterID -> UTCTime -> Port ->
-                              (Cookie -> IO a) -> IO a),
+    eticfWithCookie      :: !(forall a. RouterID -> UTCTime -> IPVersion ->
+                              Port -> (Cookie -> IO a) -> IO a),
     -- | Arrange for connections to the hostname passed to the action to exit
     -- through the given router and reach the given test address. Called with
     -- the test address, the router and the test's cookie.
-    eticfWithExitMapping :: !(forall a. HostAddress -> RouterID -> Cookie ->
+    eticfWithExitMapping :: !(forall a. HostAddressAny -> RouterID -> Cookie ->
                               (B.ByteString -> IO a) -> IO a),
     -- | The maximum number of exit test clients to run concurrently.
     eticfConcClientLimit :: !Integer,
     -- | Where Tor is listening for SOCKS connections.
     eticfSocksServer     :: !SockAddr,
-    -- | The IP address to which we make exit test connections through Tor.
-    eticfTestAddress     :: !HostAddress,
-    -- | The ports to which we make exit test connections through Tor.
-    eticfTestPorts       :: ![Port] }
+    -- | The IP addresses and ports to which we make exit test connections
+    -- through Tor: at most one IPv4 and one IPv6 address.
+    eticfTestDestinations :: ![(HostAddressAny, [Port])] }
 
 instance Eq ExitTestInitiatorConfig where
   x == y = all (\(===) -> x === y)
-    [ eq eticfConcClientLimit, eq eticfSocksServer, eq eticfTestAddress
-    , eq eticfTestPorts ]
+    [ eq eticfConcClientLimit, eq eticfSocksServer
+    , eq eticfTestDestinations ]
     where
       eq :: Eq b => (a -> b) -> a -> a -> Bool
       eq = on (==)
+
+-- | An exit test we may make: through this router, over this version of IP.
+-- The two are scheduled independently, since a router may well permit
+-- connections to us over only one of them.
+type ExitTest = (RouterID, IPVersion)
 
 -- | An internal type representing the current exit test initiator state.
 data InitiatorState = InitiatorState
   { initiatorChan     :: !(Chan InitiatorMessage)
   , runningClients    :: !(Set ThreadId)
-  , pendingTests      :: !(DistinctQueue RouterID)
+  , pendingTests      :: !(DistinctQueue ExitTest)
   , testHistory       :: !TestHistory
   , testStatus        :: !TestStatus
   , periodicTestTimer :: !ThreadId }
@@ -148,7 +156,8 @@ data InitiatorState = InitiatorState
 -- | The status of the next scheduled exit test.
 data TestStatus
   = TimerRunning !ThreadId -- ^ We're waiting for a timer to expire.
-  | TestWaiting !RouterID ![Port] !UTCTime -- ^ Run this test next.
+  -- | Run this test next, on these ports of the address.
+  | TestWaiting !RouterID !HostAddressAny ![Port] !UTCTime
   | NoTestsPending -- ^ No timer is currently running.
   deriving Eq
 
@@ -173,11 +182,11 @@ startExitTestInitiator initConf = do
         eticfConcClientLimit conf
 
     loop !conf !s
-      | TestWaiting rid ports published <- testStatus s
+      | TestWaiting rid host ports published <- testStatus s
       , canRunExitTest conf s ports = do
           log Info "Forking exit test clients for router " rid
-                   " ports " ports '.'
-          newClients <- mapM (forkTestClient conf rid published) ports
+                   " address " (showHostAddress host) " ports " ports '.'
+          newClients <- mapM (forkTestClient conf rid published host) ports
           let newRunningClients = L.foldl' (flip Set.insert) (runningClients s)
                                          newClients
           log Info "Exit test clients currently running: "
@@ -205,7 +214,7 @@ handleMessage
 handleMessage conf s (NewDirInfo routers)
   | nRouterTests == 0 = return (conf, s)
   | otherwise = do
-      log Info "Scheduling exit tests for " nRouterTests " routers."
+      log Info "Scheduling " nRouterTests " exit tests."
       now <- getCurrentTime
       let newS = s { pendingTests = newPendingTests
                    , testHistory = appendTestsToHistory now nRouterTests .
@@ -220,7 +229,7 @@ handleMessage conf s (NewDirInfo routers)
       mapAccumL ((swap .) . flip Q.enqueue) (pendingTests s)
                 (testsToSchedule conf routers)
 
-handleMessage conf s (ScheduleNextExitTest rid)
+handleMessage conf s (ScheduleNextExitTest test)
   | not testAdded = return (conf, s)
   | otherwise = do
       now <- getCurrentTime
@@ -231,7 +240,7 @@ handleMessage conf s (ScheduleNextExitTest rid)
           tid <- forkTestTimer newS
           return (conf, newS { testStatus = TimerRunning tid })
         else return (conf, newS)
-  where (testAdded,newPendingTests) = Q.unGetQueue rid (pendingTests s)
+  where (testAdded,newPendingTests) = Q.unGetQueue test (pendingTests s)
 
 handleMessage conf s (Reconfigure reconf signal) = do
   let newConf = reconf conf
@@ -258,12 +267,12 @@ handleMessage conf s (Exit tid reason)
           log Info "Pending exit tests: 0."
           return (conf, s { pendingTests = Q.empty
                           , testStatus = NoTestsPending })
-        Just (rid,ports,published,newPendingTests) -> do
+        Just (rid,host,ports,published,newPendingTests) -> do
           log Info "Pending exit tests: " (Q.length newPendingTests + 1) '.'
           log Debug "Waiting to run exit test for router " rid
-                    " ports " ports '.'
+                    " address " (showHostAddress host) " ports " ports '.'
           return (conf, s { pendingTests = newPendingTests
-                          , testStatus = TestWaiting rid ports published })
+                          , testStatus = TestWaiting rid host ports published })
   -- Periodically, add every eligible router to the exit test queue. This should
   -- catch some routers for which previous exit tests failed.
   | tid == periodicTestTimer s = do
@@ -278,11 +287,11 @@ handleMessage conf s (Exit tid reason)
 notifyNewDirInfo :: [(RouterID, Router)] -> ExitTestInitiator -> IO ()
 notifyNewDirInfo routers (ExitTestInitiator send _) = send $ NewDirInfo routers
 
--- | Schedule a router for immediate exit testing, placing it ahead of any
--- already-queued routers.
-scheduleNextExitTest :: RouterID -> ExitTestInitiator -> IO ()
-scheduleNextExitTest rid (ExitTestInitiator send _) =
-  send $ ScheduleNextExitTest rid
+-- | Schedule a router for immediate exit testing over the given version of IP,
+-- placing it ahead of any already-queued tests.
+scheduleNextExitTest :: RouterID -> IPVersion -> ExitTestInitiator -> IO ()
+scheduleNextExitTest rid version (ExitTestInitiator send _) =
+  send $ ScheduleNextExitTest (rid, version)
 
 -- | Reconfigure the exit test initiator synchronously with the given function.
 -- If the initiator exits abnormally before reconfiguring itself, throw its exit
@@ -305,35 +314,45 @@ terminateExitTestInitiator mbWait (ExitTestInitiator send tid) =
 -- Scheduling exit tests
 
 -- | Given a list of routers that should be considered for exit testing, return
--- a list of routers that should be added to the exit test queue.
-testsToSchedule :: ExitTestInitiatorConfig -> [(RouterID, Router)] -> [RouterID]
+-- a list of tests that should be added to the exit test queue.
+testsToSchedule :: ExitTestInitiatorConfig -> [(RouterID, Router)] -> [ExitTest]
 testsToSchedule conf routers =
-  [rid | (rid,rtr) <- routers, isEligibleForTesting rtr]
+  [ (rid, ipVersion host) | (rid,rtr) <- routers
+                          , dest@(host,_) <- eticfTestDestinations conf
+                          , isEligibleForTesting dest rtr ]
   where
     -- A router is eligible for being added to the exit test queue if it's
     -- marked running, we have its descriptor, and we haven't completed any
     -- exit tests through it since we received its current descriptor.
-    isEligibleForTesting r
+    isEligibleForTesting dest@(host,_) r
       | not $ rtrIsRunning r = False
       | otherwise = case rtrDescriptor r of
           Nothing -> False
           Just d
-            | Just t <- rtrTestResults r
-            , tstPublished t >= posixSecondsToUTCTime (descPublished d) -> False
-            | otherwise -> anyAllowedPorts (descExitPolicy d)
+            | Just published <- lastTested host r
+            , published >= posixSecondsToUTCTime (descPublished d) -> False
+            | otherwise -> not . null $ allowedPorts dest d
 
-    anyAllowedPorts policy =
-      any (\port -> exitPolicyAccepts (eticfTestAddress conf) port policy)
-          (eticfTestPorts conf)
+    lastTested (Host4 _) r = tstPublished `fmap` rtrTestResults r
+    lastTested (Host6 _) r = tstPublished `fmap` rtrTestResults6 r
+
+-- | Which of our listening ports a router's exit policy permits connections
+-- to. Descriptors only summarise the policy for IPv6, by port.
+allowedPorts :: (HostAddressAny, [Port]) -> Descriptor -> [Port]
+allowedPorts (host, ports) d = filter accepts ports
+  where
+    accepts port = case host of
+      Host4 addr -> exitPolicyAccepts addr port (descExitPolicy d)
+      Host6 _    -> descriptorAcceptsDestination6 (DestPort6 port) d
 
 -- | Given the current network state and the queue of pending exit tests, return
--- the router identifier, ports, and descriptor publication time of the next
+-- the router identifier, destination, and descriptor publication time of the next
 -- exit test we should execute. Also return the new queue of pending tests. If
 -- none of the routers in the pending test queue are still eligible for testing,
 -- return 'Nothing'.
 testsToExecute
-  :: ExitTestInitiatorConfig -> Map RouterID Router -> DistinctQueue RouterID
-  -> Maybe (RouterID, [Port], UTCTime, DistinctQueue RouterID)
+  :: ExitTestInitiatorConfig -> Map RouterID Router -> DistinctQueue ExitTest
+  -> Maybe (RouterID, HostAddressAny, [Port], UTCTime, DistinctQueue ExitTest)
 testsToExecute conf routers q
   -- Take the first scheduled router that's still eligible for testing.
   | test:_ <- mapMaybe toTest $ queueTails q = Just test
@@ -342,16 +361,14 @@ testsToExecute conf routers q
     -- A router is eligible for immediate exit testing if it's marked running,
     -- we have its descriptor, and its exit policy allows connections to at
     -- least one of our listening ports.
-    toTest (rid,q') = do
+    toTest ((rid,version),q') = do
+      dest@(host,_) <- L.find ((== version) . ipVersion . fst)
+                              (eticfTestDestinations conf)
       r <- M.lookup rid routers
       guard $ rtrIsRunning r
       d <- rtrDescriptor r
-      ports'@(_:_) <- return . allowedPorts $ descExitPolicy d
-      return (rid, ports', posixSecondsToUTCTime $ descPublished d, q')
-
-    allowedPorts policy =
-      filter (\port -> exitPolicyAccepts (eticfTestAddress conf) port policy)
-             (eticfTestPorts conf)
+      ports'@(_:_) <- return $ allowedPorts dest d
+      return (rid, host, ports', posixSecondsToUTCTime $ descPublished d, q')
 
     queueTails = unfoldr (maybe Nothing (\r@(_,q') -> Just (r,q')) . Q.dequeue)
 
@@ -359,16 +376,17 @@ testsToExecute conf routers q
 -- Threads
 
 -- | Fork an exit test client thread for a given router identifier, descriptor
--- publication time, and port. The exit test client associates a new cookie with
+-- publication time, address and port. The exit test client associates a new cookie with
 -- the test information and passes it to the exit test server with an HTTP
 -- request through Tor.
 forkTestClient
-  :: ExitTestInitiatorConfig -> RouterID -> UTCTime -> Port -> IO ThreadId
-forkTestClient conf rid published port =
+  :: ExitTestInitiatorConfig -> RouterID -> UTCTime -> HostAddressAny -> Port
+  -> IO ThreadId
+forkTestClient conf rid published host port =
   forkLinkIO $ do
     r <- E.try .
-      eticfWithCookie conf rid published port $ \cookie ->
-        eticfWithExitMapping conf (eticfTestAddress conf) rid cookie $
+      eticfWithCookie conf rid published (ipVersion host) port $ \cookie ->
+        eticfWithExitMapping conf host rid cookie $
           \exitHost ->
             timeout connectionTimeout .
               E.bracket connectToSocksServer hClose $ \handle ->
@@ -378,24 +396,29 @@ forkTestClient conf rid published port =
                   return ()
     case r of
       Left (E.fromException -> Just (e :: SocksError)) -> do
-        log Info "Exit test for router " rid " port " port " failed: " e
+        log Info "Exit test for router " rid ' ' over " port " port " failed: " e
         E.throwIO e
       Left (E.fromException -> Just (e :: TorControlError)) -> do
-        log Info "Exit test for router " rid " port " port " failed: " e
+        log Info "Exit test for router " rid ' ' over " port " port " failed: " e
         E.throwIO e
       Left (E.fromException -> Just (e :: E.IOException)) -> do
-        log Warn "Exit test for router " rid " port " port " failed : " e
+        log Warn "Exit test for router " rid ' ' over " port " port " failed : " e
                  ". This might indicate a problem with making application \
                  \connections through Tor. Is Tor running? Is its SocksPort \
                  \listening on " (eticfSocksServer conf) '?'
         E.throwIO e
       Left e -> E.throwIO e
       Right Nothing ->
-        log Info "Exit test for router " rid " port " port " timed out."
+        log Info "Exit test for router " rid ' ' over " port " port " timed out."
       _ ->
         log Debug "Exit test client for router " rid " port " port " finished."
   where
-    testHost = B.pack . inet_htoa . eticfTestAddress $ conf
+    over = show (ipVersion host)
+
+    -- as in a URL
+    testHost = B.pack $ case host of
+      Host4 _ -> showHostAddress host
+      Host6 _ -> "[" ++ showHostAddress host ++ "]"
 
     connectToSocksServer =
       E.bracketOnError (connectStreamSocket $ eticfSocksServer conf)

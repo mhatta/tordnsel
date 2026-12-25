@@ -10,6 +10,10 @@
 # 10.200.0.{1,11,12,13,99} are added to the loopback interface, which needs
 # root; set SUDO=sudo to run just that step with sudo. Set KEEP=1 to keep the
 # working directory (logs, Tor data) afterwards.
+#
+# If the host has IPv6 (even if only on the loopback interface), exit tests
+# are made over IPv6 as well, with 2001:db8::{1,99} on that interface. Without,
+# those checks are skipped, unless REQUIRE_IPV6=1 says that they mustn't be.
 
 # -E makes the ERR trap below fire for failures inside functions too.
 set -Eeuo pipefail
@@ -107,6 +111,20 @@ nibbles() {
 print(".".join(reversed(ipaddress.ip_address(sys.argv[1]).packed.hex())))' "$1"
 }
 
+# getconf_tor OPTION -> its value in the client's Tor
+getconf_tor() {
+  python3 - "$control_port" "$client/control_auth_cookie" "$1" <<'EOF'
+import socket, sys
+port, cookie, option = sys.argv[1:]
+conn = socket.create_connection(("127.0.0.1", int(port))).makefile("rwb")
+for command in ["AUTHENTICATE " + open(cookie, "rb").read().hex(), "GETCONF " + option]:
+    conn.write(command.encode() + b"\r\n")
+    conn.flush()
+    reply = conn.readline().decode().strip()
+print(reply.partition("=")[2])
+EOF
+}
+
 http() { curl -s --noproxy '*' "http://127.0.0.1:$http_port$1"; }
 
 log "Preparing chutney in $work."
@@ -155,6 +173,17 @@ for a in 1 11 12 13 99; do
   ip -4 addr show dev lo | grep -q "inet 10\.200\.0\.$a/" ||
     ${SUDO:-} ip addr add "10.200.0.$a/32" dev lo
 done
+
+ipv6=1
+for a in 1 99; do
+  [ -e /proc/net/if_inet6 ] &&
+    { ip -6 addr show dev lo | grep -q "inet6 2001:db8::$a/" ||
+      ${SUDO:-} ip -6 addr add "2001:db8::$a/128" dev lo nodad; } || ipv6=0
+done
+if [ "$ipv6" = 0 ]; then
+  log "This host has no IPv6; not testing exits over IPv6."
+  if [ "${REQUIRE_IPV6:-0}" = 1 ]; then exit 69; fi
+fi
 
 export CHUTNEY_TOR=${CHUTNEY_TOR:-$(command -v tor)}
 export CHUTNEY_TOR_GENCERT=${CHUTNEY_TOR_GENCERT:-$(command -v tor-gencert)}
@@ -219,6 +248,12 @@ ExitList web 198.51.100.7:443
 HTTPListenAddress 127.0.0.1:$http_port
 HTTPMetricsAllowFrom 127.0.0.1
 EOF
+if [ "$ipv6" = 1 ]; then
+  cat >> "$work/tordnsel.conf" <<EOF
+TestListenAddress [2001:db8::1]:6667
+TestDestinationAddress [2001:db8::1]:6667
+EOF
+fi
 "$tordnsel" -f "$work/tordnsel.conf" --verify-config
 "$tordnsel" -f "$work/tordnsel.conf" > "$work/tordnsel.out" 2>&1 &
 td_pid=$!
@@ -228,6 +263,10 @@ tested() {
        sort -u | wc -l)" -ge 3 ]
 }
 wait_for "exit tests through all three exits" 600 tested
+if [ "$ipv6" = 1 ]; then
+  wait_for "an exit test over IPv6" 600 \
+    grep -q 'Exit test through router .* accepted from 2001:db8::99' "$work/tordnsel.log"
+fi
 grep 'Exit test through router' "$work/tordnsel.log" | awk '!seen[$8]++ { print "      " $0 }' >&2
 
 z=$zone
@@ -296,7 +335,9 @@ check "/api/v1/list" \
   "$(http '/api/v1/list?ip=10.200.0.13&list=ircnet')"
 check "/torbulkexitlist" "10.200.0.11 10.200.0.12 10.200.0.99" \
   "$(http '/torbulkexitlist?ip=198.51.100.7&port=80' | tr '\n' ' ' | sed 's/ $//')"
-check "/torbulkexitlist, family=6" "2001:db8::13" "$(http '/torbulkexitlist?family=6')"
+if [ "$ipv6" = 1 ]; then tested6=" 2001:db8::99"; else tested6=; fi
+check "/torbulkexitlist, family=6" "2001:db8::12 2001:db8::13$tested6" \
+  "$(http '/torbulkexitlist?family=6' | tr '\n' ' ' | sed 's/ $//')"
 check "/api/v1/ip-port, IPv6" '"listed":true' \
   "$(http '/api/v1/ip-port?ip=2001:db8::13&port=443&dest=2001:db8:ffff::7' | grep -o '"listed":true')"
 check "/exit-addresses lists three exits" "3" \
@@ -305,7 +346,28 @@ check "/api/v1/exit lists exit C" '"listed":true' \
   "$(http '/api/v1/exit?ip=10.200.0.13' | grep -o '"listed":true')"
 check "/metrics: three running exits" "tordnsel_running_exits 3" \
   "$(http /metrics | grep '^tordnsel_running_exits ')"
+check "/metrics: exits with an IPv6 address the consensus doesn't list" \
+  'tordnsel_ipv6_exits{consensus="none"} 2' \
+  "$(http /metrics | grep '^tordnsel_ipv6_exits{consensus="none"}')"
 check "/api/ip, direct" '{"IsTor":false,"IP":"127.0.0.1"}' "$(http /api/ip)"
+
+if [ "$ipv6" = 1 ]; then
+  echo "Exit tests over IPv6"
+  exit_b6=$(nibbles 2001:db8::99)
+  check "exit B by its tested exit address"   "NOERROR 127.0.0.2" "$(dns $exit_b6.$z)"
+  check "exit B, port 80"                     "NOERROR 127.0.0.2" "$(dns $exit_b6.80.$dest6.ip-port.$z)"
+  check "/api/v1/exit says it's from a test" '"source":"exit-test"' \
+    "$(http '/api/v1/exit?ip=2001:db8::99' | grep -o '"source":"[a-z-]*"')"
+  check "/exit-addresses?family=6" "ExitAddress6 2001:db8::99" \
+    "$(http '/exit-addresses?family=6' | grep '^ExitAddress' | cut -d ' ' -f 1,2)"
+  check "/exit-addresses has none of it" "0" \
+    "$(http /exit-addresses | grep -c ExitAddress6 || true)"
+  # TorDNSEL needs this Tor option for these tests, and puts it back.
+  check "AllowNonRFC953Hostnames, meanwhile" "1" "$(getconf_tor AllowNonRFC953Hostnames)"
+  kill "$td_pid" && wait "$td_pid" || true
+  td_pid=
+  check "AllowNonRFC953Hostnames, afterwards" "0" "$(getconf_tor AllowNonRFC953Hostnames)"
+fi
 
 echo
 if [ "$failures" -eq 0 ]; then

@@ -43,14 +43,15 @@ import Test.HUnit (Test(..), (@=?), (@?), assertFailure)
 import TorDNSEL.Files
   (readSmallRegularFile, createFileExclusively, isGroupOrWorldWritable)
 
+import TorDNSEL.AddressPattern (HostAddressAny(..))
 import TorDNSEL.Directory.Internals
 import TorDNSEL.ExitTest.Request (Cookie(..), createRequest)
 import TorDNSEL.ExitTest.Server.Internals
   ( startExitTestServer, terminateExitTestServer, ExitTestServerConfig(..)
-  , maxTestClientsPerAddress )
+  , maxTestClientsPerNetwork )
 import TorDNSEL.Fixtures
 import TorDNSEL.NetworkState.Internals
-  ( newConsensus, exitMappingName, takeCookie, acceptTestedAddress
+  ( newConsensus, exitMappingName, exitMappingTarget, takeCookie, acceptTestedAddress
   , maxTestedAddresses, mergeExitAddrsWithNetState )
 import TorDNSEL.NetworkState.Storage.Internals
   ( ExitAddress(..), renderExitAddress, readExitAddresses, replaceExitAddresses
@@ -63,7 +64,19 @@ import TorDNSEL.Util (encodeBase16, htonl, Port(..))
 tests :: Test
 tests = TestList [ protocolInfo', safeCookie, authChallenge, cookieFiles
                  , fakeTor, exitTestCookies, exitTestListener, addressMap
-                 , replies, consensusEvent, consensus, mapping ]
+                 , replies, consensusEvent, consensus, mapping
+                 , confReplies ]
+
+-- | Replies to GETCONF. (Some options have digits in their names.)
+confReplies :: Test
+confReplies = TestCase $ do
+  let parse = either (Left . ($ "")) Right . parseConfReply
+  Right ("FetchUselessDescriptors", Just "0") @=?
+    parse "FetchUselessDescriptors=0"
+  Right ("AllowNonRFC953Hostnames", Just "0") @=?
+    parse "AllowNonRFC953Hostnames=0"
+  Right ("Nickname", Nothing) @=? parse "Nickname"
+  either (const True) (const False) (parse "Some thing=0") @? "junk accepted"
 
 -- | The PROTOCOLINFO reply of Tor 0.4.9.6 with cookie authentication.
 protocolInfo' :: Test
@@ -281,7 +294,7 @@ exitTestListener = TestCase $ do
         bind c (SockAddrInet 0 (htonl src))
         connect c addr
         return c
-  silent <- mapM (const $ from 0x7f000001) [1 .. maxTestClientsPerAddress]
+  silent <- mapM (const $ from 0x7f000001) [1 .. maxTestClientsPerNetwork]
   threadDelay 100000
   extra <- from 0x7f000001
   closed <- timeout 1000000 (E.try (NSB.recv extra 1))
@@ -289,12 +302,12 @@ exitTestListener = TestCase $ do
     Just (Right "")                   -> return ()
     Just (Left (_ :: E.IOException))  -> return ()
     _ -> assertFailure "connection over the limit kept open"
-  -- another address is still served
+  -- another network is still served
   let cookie = Cookie (B.replicate 32 'k')
-  other <- from 0x7f000002
+  other <- from 0x7f000102
   NSB.sendAll other (createRequest "127.0.0.1" (Port 80) cookie)
   r <- timeout 2000000 (takeMVar got)
-  Just (cookie, 0x7f000002) @=? r
+  Just (cookie, Host4 0x7f000102) @=? r
   mapM_ close (extra : other : silent)
   terminateExitTestServer Nothing server
 
@@ -397,6 +410,12 @@ mapping = TestCase $ do
   "tdeadbeef000000000000.tordnsel-test.invalid" @=? name
   B.all (\c -> c `elem` (['a'..'z'] ++ ['0'..'9'] ++ "-.")) name
     @? "a valid destination for MAPADDRESS"
+  -- which stands for one of our addresses, reached through the router
+  let fp = "6161616161616161616161616161616161616161"
+  B.concat ["192.0.2.1.", fp, ".exit"] @=?
+    exitMappingTarget (Host4 0xc0000201) ridA
+  B.concat ["[2001:db8::1].", fp, ".exit"] @=?
+    exitMappingTarget (Host6 (0x20010db8, 0, 0, 1)) ridA
 
 nsLines :: [B.ByteString]
 nsLines =

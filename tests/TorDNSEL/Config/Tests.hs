@@ -23,12 +23,21 @@ import Network.Socket (SockAddr(..))
 import Test.HUnit (Test(..), (@=?))
 
 import TorDNSEL.Config.Internals
-import TorDNSEL.AddressPattern (AddressPattern(..))
+import TorDNSEL.AddressPattern (AddressPattern(..), HostAddressAny(..))
 import TorDNSEL.DNS.Server (maxTCPConnections)
 import TorDNSEL.Main
   (supplementaryGroups, reservedFileDesc, testClientLimit)
-import TorDNSEL.Util (hush, htonl)
+import TorDNSEL.Util (Port(..), hush, htonl)
 import TorDNSEL.Web (maxWebHandlers)
+
+-- | The exit test listeners and destinations, given both options.
+testAddrs :: B.ByteString -> B.ByteString
+          -> Maybe ([SockAddr], [(HostAddressAny, [Port])])
+testAddrs listen dest = do
+  conf <- hush . makeConfig $ M.insert "testlistenaddress" listen
+            (M.insert "testdestinationaddress" dest config)
+  t <- cfTestConfig conf
+  return (testListenSockAddrs t, tcfTestDestinationAddress t)
 
 tests = TestList . map TestCase $
   [ Just config @=? hush (parseConfigFile configFile)
@@ -82,6 +91,28 @@ tests = TestList . map TestCase $
       @=? map (fmap cfHTTPRateLimit . hush . makeConfig)
               [ config, M.insert "httpratelimit" "0" config
               , M.insert "httpratelimit" "-1" config ]
+  -- exit test addresses, IPv4 and IPv6
+  , Just ( [ SockAddrInet 80 (htonl 0x0a000001)
+           , SockAddrInet6 80 0 (0x20010db8, 0, 0, 1) 0
+           , SockAddrInet6 443 0 (0x20010db8, 0, 0, 1) 0 ]
+         , [ (Host4 0xc0000201, [Port 80])
+           , (Host6 (0x20010db8, 0, 0, 1), [Port 80, Port 443]) ] )
+      @=? testAddrs "10.0.0.1:80\n[2001:db8::1]:80,443"
+                    "192.0.2.1:80\n[2001:db8::1]:80,443"
+  -- IPv6 only
+  , Just ( [SockAddrInet6 80 0 (0, 0, 0, 0) 0]
+         , [(Host6 (0x20010db8, 0, 0, 1), [Port 80])] )
+      @=? testAddrs "[::]:80" "[2001:db8::1]:80"
+  -- two addresses of a kind to test at, one we don't listen for, an IPv4
+  -- address in disguise, a listener given twice, junk
+  , replicate 7 Nothing @=? map (uncurry testAddrs)
+      [ ("10.0.0.1:80", "192.0.2.1:80\n192.0.2.2:80")
+      , ("10.0.0.1:80", "192.0.2.1:80\n[2001:db8::1]:80")
+      , ("[::ffff:10.0.0.1]:80", "[2001:db8::1]:80")
+      , ("10.0.0.1:80,80", "192.0.2.1:80")
+      , ("[2001:db8::1:80", "[2001:db8::1]:80")
+      , ("2001:db8::1:80", "[2001:db8::1]:80")
+      , ("", "192.0.2.1:80") ]
   -- file descriptors: exit tests leave enough for every connection the
   -- servers may have open, but get some however few there are
   , Just True @=? fmap (\c -> reservedFileDesc c > toInteger maxTCPConnections &&
