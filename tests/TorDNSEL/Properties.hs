@@ -28,8 +28,7 @@ import Test.HUnit (Test(..), assertFailure)
 import Test.QuickCheck
 
 import TorDNSEL.DNS.Internals
-import TorDNSEL.DNS.Server.Internals
-  (RateDecision(..), rateLimit, emptyRateLimiter)
+import TorDNSEL.RateLimit (RateDecision(..), rateLimit, emptyRateLimiter)
 import TorDNSEL.Socks.Internals (Response(..), Result(..), decodeResponse)
 import TorDNSEL.TorControl.Internals (parseAuthChallenge)
 import TorDNSEL.ExitTest.Request (getRequest)

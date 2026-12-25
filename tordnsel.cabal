@@ -96,6 +96,7 @@ library
                     TorDNSEL.NetworkState.Storage.Internals
                     TorDNSEL.NetworkState.Types
                     TorDNSEL.Random
+                    TorDNSEL.RateLimit
                     TorDNSEL.Socks
                     TorDNSEL.Socks.Internals
                     TorDNSEL.Statistics

@@ -36,6 +36,7 @@ import TorDNSEL.DNS
 import TorDNSEL.DNS.Internals
   (Packet(..), encodeMessage, decodeMessage, tcpFrame, renderEDNSOptions)
 import TorDNSEL.DNS.Server.Internals
+import TorDNSEL.RateLimit
 import TorDNSEL.Directory.Internals
   (RouterID(..), Rule(..), RuleType(..), PortPolicy(..), mkDescriptor, withIPv6)
 import TorDNSEL.ExitList
@@ -414,6 +415,30 @@ rateLimiting = TestCase $ do
   rl5 <- run 100 (v6 0x00000100) emptyRateLimiter [Allow, Allow, Slip]
   _   <- run 100 (v6 0x000001ff) rl5 [Drop]
   _   <- run 100 (v6 0x00000200) rl5 [Allow]
+  -- ... and in their /48 and /32 too, which have four and sixteen times the
+  -- rate: here eight queries from one /48, whatever its /56s, and 32 from
+  -- one /32, whatever its /48s
+  let from hosts = L.foldl'
+        (\(n, rl) a -> case rateLimit 2 100 a rl of
+                         (Allow, rl') -> (n + 1 :: Int, rl')
+                         (_, rl')     -> (n, rl'))
+        (0, emptyRateLimiter) hosts
+      (n48, rl48) = from [v6 (b * 0x100) | b <- [0 .. 255]]
+      (n32, rl32) = from [v6 (b * 0x10000) | b <- [0 .. 999]]
+  (8, 32) @=? (n48, n32)
+  -- the refused ones took up no room
+  (8, 32) @=? (M.size (rlBuckets rl48), M.size (rlBuckets rl32))
+  -- elsewhere, nobody notices
+  _ <- run 100 (SockAddrInet6 40000 0 (0x20010db9, 0, 0, 1) 0) rl32
+         [Allow, Allow, Slip]
+  -- a second later, all is forgotten
+  let (_, later) = rateLimit 2 101 (v4 "192.0.2.1") rl32
+  (1, 0) @=? (M.size (rlBuckets later), M.size (rlNestedBuckets later))
+  -- a request may count for several, up to a full bucket
+  let costly n = fst . rateLimitCost n 20 100 (v4 "192.0.2.1")
+      (_, spent) = rateLimitCost 15 20 100 (v4 "192.0.2.1") emptyRateLimiter
+  (Allow, Slip, Allow) @=?
+    (costly 5 spent, costly 6 spent, costly 1000 emptyRateLimiter)
   -- IPv4-mapped IPv6 addresses count as IPv4: they share the IPv4
   -- network's bucket, not one bucket for all of them
   let mapped x = SockAddrInet6 40000 0 (0, 0, 0xffff, ip x) 0
@@ -425,7 +450,7 @@ rateLimiting = TestCase $ do
   -- at most so many networks are tracked; others share a bucket with their
   -- wider network (an IPv4 /16), of which a quarter as many are tracked
   -- (at least one); beyond that, they're treated as limited
-  let step (ds, rl) a = let (d, rl') = rateLimitWith 2 1 100 (v4 a) rl
+  let step (ds, rl) a = let (d, rl') = rateLimitWith 2 1 1 100 (v4 a) rl
                         in (d : ds, rl')
       (ds7, rl7) = L.foldl' step ([], emptyRateLimiter)
                      [ "192.0.2.1", "192.0.3.1"   -- tracked
