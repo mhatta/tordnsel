@@ -100,6 +100,23 @@ connLimits = do
       show3 n = B.pack ("192.0." ++ show n ++ ".1")
   Nothing @=? (const () <$> reserveConn 2 (v4 "192.0.9.1") c2)
   Just () @=? (const () <$> reserveConn 2 (v4 "198.51.100.1") c2)
+  -- counted by host, as for exit tests: a neighbour isn't affected, but a
+  -- whole /24, /56, /48 or /32 has its bound
+  let hosts = foldl (\(n, c) x -> maybe (n, c) ((,) (n + 1 :: Int)) $
+                                    reserveConnIn (hostKeys x) 2 c)
+                    (0, emptyConnCounts)
+      a4 = [v4 (B.pack ("192.0.2." ++ show n)) | n <- [0 .. 255 :: Int]]
+      times n = concatMap (replicate n)
+      (h1, held) = hosts (replicate 10 (head a4))
+  2 @=? h1
+  Just () @=? (const () <$> reserveConnIn (hostKeys (a4 !! 1)) 2 held)
+  0 @=? connCountsSize (iterate (releaseConnIn (hostKeys (head a4))) held !! 2)
+  [64, 2, 8, 32, 128] @=? map (fst . hosts)
+    [ times 3 a4
+    , times 9 [v6 0x20010db8 0]                                -- a /64
+    , times 9 [v6 0x20010db8 n | n <- [0 .. 255]]              -- a /56
+    , times 3 [v6 0x20010db8 (n * 0x100) | n <- [0 .. 255]]    -- a /48
+    , times 3 [v6 0x20010db8 (n * 0x10000) | n <- [0 .. 255]] ] -- a /32
   -- an IPv4-mapped address counts as IPv4
   Nothing @=? (const () <$>
     reserveConn 2 (SockAddrInet6 80 0 (0, 0, 0xffff, ip "192.0.2.9") 0) c1)

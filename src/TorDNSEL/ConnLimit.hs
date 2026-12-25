@@ -28,6 +28,9 @@ module TorDNSEL.ConnLimit (
   , emptyConnCounts
   , reserveConn
   , releaseConn
+  , hostKeys
+  , reserveConnIn
+  , releaseConnIn
   , connCountsSize
   ) where
 
@@ -61,6 +64,25 @@ keys4 :: Word32 -> [(NetKey, Int)]
 keys4 a = [(Key4 24 (a .&. mask 24), 1), (Key4 16 (a .&. mask 16), 4)]
   where mask n = (0xffffffff `shiftL` (32 - n)) :: Word32
 
+-- | As 'netKeys', but starting from single hosts: an IPv4 address, or an IPv6
+-- \/64, which is what one host can have at the least. For servers whose
+-- clients' neighbours may be their enemies: networks wider than that get many
+-- times what a host may hold, so that keeping one's neighbours out takes many
+-- hosts, while there's still a bound on what one IPv6 provider's customer
+-- can take.
+hostKeys :: SockAddr -> [(NetKey, Int)]
+hostKeys (SockAddrInet _ a) = hostKeys4 (ntohl a)
+hostKeys (SockAddrInet6 _ _ (0, 0, 0xffff, a) _) = hostKeys4 a
+hostKeys (SockAddrInet6 _ _ (a, b, _, _) _) =
+  [ (Key6 64 a b, 1)
+  , (Key6 56 a (b .&. 0xffffff00), 4)
+  , (Key6 48 a (b .&. 0xffff0000), 16)
+  , (Key6 32 a 0, 64) ]
+hostKeys _ = [(KeyOther, 1)]
+
+hostKeys4 :: Word32 -> [(NetKey, Int)]
+hostKeys4 a = [(Key4 32 a, 1), (Key4 24 (a .&. 0xffffff00), 32)]
+
 -- | How many connections each network holds.
 newtype ConnCounts = ConnCounts (M.Map NetKey Int)
 
@@ -74,17 +96,24 @@ connCountsSize (ConnCounts m) = M.size m
 -- | Count a new connection from the client, if every network it's in has
 -- room for one more, given the limit for its smallest network.
 reserveConn :: Int -> SockAddr -> ConnCounts -> Maybe ConnCounts
-reserveConn base addr (ConnCounts m)
+reserveConn base addr = reserveConnIn (netKeys addr) base
+
+-- | 'reserveConn' for a client in the given networks.
+reserveConnIn :: [(NetKey, Int)] -> Int -> ConnCounts -> Maybe ConnCounts
+reserveConnIn keys base (ConnCounts m)
   | all room keys = Just . ConnCounts $!
       foldl (\ !m' (k, _) -> M.insertWith (+) k 1 m') m keys
   | otherwise = Nothing
   where
-    keys = netKeys addr
     room (k, times) = M.findWithDefault 0 k m < base * times
 
 -- | Stop counting a connection 'reserveConn' counted.
 releaseConn :: SockAddr -> ConnCounts -> ConnCounts
-releaseConn addr (ConnCounts m) =
-  ConnCounts $! foldl (\ !m' (k, _) -> M.update dec k m') m (netKeys addr)
+releaseConn addr = releaseConnIn (netKeys addr)
+
+-- | Stop counting a connection 'reserveConnIn' counted.
+releaseConnIn :: [(NetKey, Int)] -> ConnCounts -> ConnCounts
+releaseConnIn keys (ConnCounts m) =
+  ConnCounts $! foldl (\ !m' (k, _) -> M.update dec k m') m keys
   where dec n | n <= 1    = Nothing
               | otherwise = Just (n - 1)

@@ -48,7 +48,7 @@ import TorDNSEL.Directory.Internals
 import TorDNSEL.ExitTest.Request (Cookie(..), createRequest)
 import TorDNSEL.ExitTest.Server.Internals
   ( startExitTestServer, terminateExitTestServer, ExitTestServerConfig(..)
-  , maxTestClientsPerNetwork )
+  , maxTestClientsPerHost )
 import TorDNSEL.Fixtures
 import TorDNSEL.NetworkState.Internals
   ( newConsensus, exitMappingName, exitMappingTarget, takeCookie, acceptTestedAddress
@@ -294,7 +294,7 @@ exitTestListener = TestCase $ do
         bind c (SockAddrInet 0 (htonl src))
         connect c addr
         return c
-  silent <- mapM (const $ from 0x7f000001) [1 .. maxTestClientsPerNetwork]
+  silent <- mapM (const $ from 0x7f000001) [1 .. maxTestClientsPerHost]
   threadDelay 100000
   extra <- from 0x7f000001
   closed <- timeout 1000000 (E.try (NSB.recv extra 1))
@@ -302,12 +302,12 @@ exitTestListener = TestCase $ do
     Just (Right "")                   -> return ()
     Just (Left (_ :: E.IOException))  -> return ()
     _ -> assertFailure "connection over the limit kept open"
-  -- another network is still served
+  -- its neighbour is still served
   let cookie = Cookie (B.replicate 32 'k')
-  other <- from 0x7f000102
+  other <- from 0x7f000002
   NSB.sendAll other (createRequest "127.0.0.1" (Port 80) cookie)
   r <- timeout 2000000 (takeMVar got)
-  Just (cookie, Host4 0x7f000102) @=? r
+  Just (cookie, Host4 0x7f000002) @=? r
   mapM_ close (extra : other : silent)
   terminateExitTestServer Nothing server
 

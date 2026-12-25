@@ -134,12 +134,13 @@ startExitTestServer socks initConf = do
 
   return $ ExitTestServer (writeMsgChan chan) tid
 
--- | How many exit test connections one client network, an IPv4 \/24 or an
--- IPv6 \/56, may have open at once; wider networks may have a few times as
--- many (see "TorDNSEL.ConnLimit"). A host or its neighbours may run several
--- exits, each tested on several ports at once.
-maxTestClientsPerNetwork :: Int
-maxTestClientsPerNetwork = 32
+-- | How many exit test connections one host, an IPv4 address or an IPv6 \/64,
+-- may have open at once; the networks around it may have many times as many
+-- ('hostKeys'), so that nobody can easily stop the tests of an exit in the
+-- same data centre. A host may run several exits, each tested on several ports
+-- at once.
+maxTestClientsPerHost :: Int
+maxTestClientsPerHost = 16
 
 -- | Start a listener thread, returning its 'ThreadId'.
 startListenerThread :: (Socket -> SockAddr -> IO ()) -> QSemN -> SocketOwner
@@ -188,13 +189,14 @@ reopenSocketIfClosed addr mbSock = MaybeT $ do
 handleMessage :: ExitTestServerConfig -> ServerState -> ServerMessage
               -> IO (ExitTestServerConfig, ServerState)
 handleMessage conf s (NewClient sock peer) =
-  case (hostAddressOf peer, reserveConn maxTestClientsPerNetwork peer (perClient s)) of
+  case (hostAddressOf peer, reserveConnIn (hostKeys peer) maxTestClientsPerHost
+                                            (perClient s)) of
     -- Our listeners are IP sockets, so this shouldn't happen; if it does,
     -- don't let it leak the client's socket and its handler slot.
     (Nothing, _) -> do
       log Warn "Bug: An exit test client connected from " peer "; closing it."
       dropClient
-    -- Anyone can connect here. One network may not take all the handlers,
+    -- Anyone can connect here. One host may not take all the handlers,
     -- which would stop our exit tests (the exits connecting to us).
     (_, Nothing) -> do
       log Debug "Exit test client " peer " has too many connections; closing."
@@ -290,7 +292,7 @@ handleMessage conf s (Exit tid reason)
                                    \abnormally: " reason
         NormalExit     -> return ()
     return (conf, s { handlers = M.delete tid (handlers s)
-                    , perClient = releaseConn addr (perClient s) })
+                    , perClient = releaseConnIn (hostKeys addr) (perClient s) })
   | tid `S.member` deadListeners s =
     return (conf, s { deadListeners = S.delete tid (deadListeners s) })
   | Just (Listener addr sock owner) <- tid `M.lookup` listenerThreads s = do
