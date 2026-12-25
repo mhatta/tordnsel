@@ -17,15 +17,17 @@ import Data.Either (isLeft)
 import qualified Data.Map as M
 import Data.Maybe (isJust)
 import qualified Data.Set as S
-import Network.Socket (HostAddress)
+import Network.Socket (HostAddress, HostAddress6)
 import Test.HUnit (Test(..), (@=?), (@?))
 
+import TorDNSEL.AddressPattern (HostAddressAny(..))
 import TorDNSEL.Directory.Internals
 import TorDNSEL.Document
 import TorDNSEL.ExitList
 import TorDNSEL.NetworkState.Internals
   ( maxRoutersPerTestedAddress, roomAtAddress, forgetTestedAddresses
-  , newDescriptor, newRouterStatus, expireOldInfo )
+  , newDescriptor, newRouterStatus, expireOldInfo, newExitAddress
+  , acceptTestedAddress, maxTestedAddresses )
 import TorDNSEL.NetworkState.Types
 import TorDNSEL.Fixtures (networkState, now, ridA)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
@@ -34,7 +36,58 @@ import TorDNSEL.Util
 tests :: Test
 tests = TestList [ patterns, namedLists, someAccepted, boundedWork, listHits
                  , routersPerAddress, forgettingAddresses, runningFlag
-                 , futureDescriptors, ipv6Exits ]
+                 , futureDescriptors, ipv6Exits, ipv6Tests ]
+
+-- | Exit addresses found by tests over IPv6: listed in addition to the one
+-- in the descriptor, whatever the consensus says of that, until they expire.
+ipv6Tests :: Test
+ipv6Tests = TestCase $ do
+  let utc = posixSecondsToUTCTime
+      ridD = RtrId (B.replicate 20 'd')
+      own    = (0x20010db8, 0, 0, 0x60) :: HostAddress6
+      tested = (0x20010db8, 0, 0, 0x99) :: HostAddress6
+      new    = (0x20010db8, 0, 0, 0x61) :: HostAddress6
+      exit6 = withIPv6 [own] (PortPolicy Accept [(Port 443, Port 443)])
+                (mkDescriptor (ip "10.0.0.60") (now - 3600) ridD
+                              [Rule Reject 0 0 0 65535])
+      s1 = newDescriptor (utc now) networkState exit6
+      router s = maybe (error "no router") id (M.lookup ridD (nsRouters s))
+      seen a s = snd $ newExitAddress (utc (now - 60)) (utc (now - 3600))
+                                      (router s) ridD a s
+      s2 = seen tested s1
+      listed s = exitAddressesTo6 now s DestAny6
+      results = maybe [] (M.keys . tstAddresses) . rtrTestResults6 . router
+      strict s = s { nsRequireConsensus6 = True }
+  ([own, tested], [tested]) @=? (listed s2, results s2)
+  (True, False) @=? ( isExitTo6 now s2 tested (DestPort6 (Port 443))
+                    , isExitTo6 now s2 tested (DestPort6 (Port 80)) )
+  [ridD] @=? exitFingerprints6 now s2 tested DestAny6
+  -- the results over IPv4 and the IPv4 addresses are as they were
+  (M.keys (nsAddrs s1), False) @=?
+    (M.keys (nsAddrs s2), isJust (rtrTestResults (router s2)))
+  -- the consensus lists no address for it: the tested one stays, and the
+  -- descriptor's counts again once a test shows it
+  [tested] @=? listed (strict s2)
+  [own, tested] @=? listed (strict (seen own s2))
+  -- the address moves: results from the old one go, others stay
+  let s3 = newDescriptor (utc now) (seen own s2)
+             exit6 { descPublished = now - 10, descOrAddrs6 = [new] }
+  ([new, tested], [tested]) @=? (listed s3, results s3)
+  -- a day later the test has expired, but not the descriptor's address,
+  -- even if a test had shown it too
+  let dayLater = utc (now + 86400)
+      alive = newRouterStatus dayLater (seen own s2) (RS ridD dayLater True Nothing)
+      s4 = expireOldInfo dayLater alive
+  ([own], []) @=? (M.keys (nsAddrs6 s4), results s4)
+  -- the operator excludes an address, IPv6 networks included
+  let s5 = forgetTestedAddresses (== Host6 tested) s2
+  ([own], []) @=? (listed s5, results s5)
+  -- the caps are those for IPv4
+  let nth n = (0x20010db8, 1, 0, n) :: HostAddress6
+      many = foldr seen s1 (map nth [1 .. fromIntegral maxTestedAddresses])
+  (True, False) @=? ( acceptTestedAddress (router many) (nth 1)
+                    , acceptTestedAddress (router many) tested )
+
 
 -- | Relays advertising an IPv6 address and accepting IPv6 connections are
 -- listed at that address, for the ports their summary accepts.
@@ -268,10 +321,10 @@ forgettingAddresses = TestList . map TestCase $
     -- stays mapped to ridA
   , Just (S.singleton ridA) @=?
       M.lookup (ip "10.0.0.11") (nsAddrs (forgetTestedAddresses
-        (== ip "10.0.0.11") withOwn))
+        (== Host4 (ip "10.0.0.11")) withOwn))
   , networkState `same` forgetTestedAddresses (const False) networkState ]
   where
-    gone = forgetTestedAddresses (== ip "10.0.0.99") networkState
+    gone = forgetTestedAddresses (== Host4 (ip "10.0.0.99")) networkState
     withOwn = networkState { nsRouters = M.adjust
       (\r -> r { rtrTestResults = fmap (\t -> t { tstAddresses =
                    M.insert (ip "10.0.0.11") (posixSecondsToUTCTime (now - 60))

@@ -16,8 +16,11 @@ module TorDNSEL.NetworkState.Storage (
     StorageConfig(..)
   , StorageManager
   , ExitAddress(..)
+  , eaResults
   , mkExitAddress
   , renderExitAddress
+  , onlyIPv4
+  , onlyIPv6
   , startStorageManager
   , readExitAddressesFromStorage
   , rebuildExitAddressStorage

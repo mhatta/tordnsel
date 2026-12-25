@@ -22,7 +22,7 @@ import Prelude hiding (log)
 import Control.Arrow (second)
 import Control.Concurrent.Chan (newChan, readChan, writeChan)
 import qualified Control.Exception as E
-import Control.Monad (liftM2, when, forM)
+import Control.Monad (liftM, liftM2, mplus, when, forM)
 import Control.Monad.Except (MonadError(throwError))
 import Control.Monad.Fix (fix)
 import qualified Data.ByteString.Char8 as B
@@ -33,7 +33,7 @@ import Data.Map (Map)
 import qualified Data.Map as M
 import Data.Maybe (mapMaybe, catMaybes)
 import Data.Time (UTCTime)
-import Network.Socket (HostAddress)
+import Network.Socket (HostAddress, HostAddress6)
 import System.Directory (renameFile)
 import System.IO
   (Handle, openFile, hFlush, hClose, IOMode(AppendMode, WriteMode))
@@ -196,25 +196,54 @@ data ExitAddress = ExitAddress
     -- helps us decide when to discard a router.
     eaLastStatus :: !UTCTime,
     -- | A map from exit address to when the address was last seen.
-    eaAddresses  :: !(Map HostAddress UTCTime)
+    eaAddresses  :: !(Map HostAddress UTCTime),
+    -- | The results of exit tests over IPv6. Without any over IPv4,
+    -- 'eaPublished' is from these.
+    eaResults6   :: !(Maybe (TestResults HostAddress6))
   } deriving Eq
+
+-- | The results of exit tests over IPv4, if there are any.
+eaResults :: ExitAddress -> Maybe (TestResults HostAddress)
+eaResults x | M.null (eaAddresses x) = Nothing
+            | otherwise = Just $! TestResults (eaPublished x) (eaAddresses x)
 
 instance Show ExitAddress where
   showsPrec _ = cat . renderExitAddress
 
 -- | Exit test results are represented using the same document meta-format Tor
 -- uses for router descriptors and network status documents.
+--
+-- IPv6 addresses come under keywords of their own, which versions before 0.7
+-- don't know and skip.
 renderExitAddress :: ExitAddress -> B.ByteString
 renderExitAddress x = B.unlines $
   [ B.pack "ExitNode " `B.append` renderID (eaRouterID x)
   , B.pack "Published " `B.append` renderTime (eaPublished x)
   , B.pack "LastStatus " `B.append` renderTime (eaLastStatus x) ] ++
-  (map renderTest . sortBy (compare `on` snd) . M.assocs . eaAddresses $ x)
+  tests (B.pack "ExitAddress") inet_htoa (eaAddresses x) ++
+  maybe [] (\t -> B.pack "Published6 " `B.append` renderTime (tstPublished t) :
+                  tests (B.pack "ExitAddress6") inet_htoa6 (tstAddresses t))
+           (eaResults6 x)
   where
     renderID = B.map toUpper . encodeBase16RouterID
-    renderTest (addr,time) =
-      B.unwords [B.pack "ExitAddress", B.pack $ inet_htoa addr, renderTime time]
+    tests :: B.ByteString -> (a -> String) -> Map a UTCTime -> [B.ByteString]
+    tests keyword showAddr addrs =
+      [ B.unwords [keyword, B.pack (showAddr addr), renderTime time]
+      | (addr,time) <- sortBy (compare `on` snd) (M.assocs addrs) ]
     renderTime = B.pack . take 19 . show
+
+-- | An entry with only its results over IPv4: what 'renderExitAddress' gave
+-- before there were any over IPv6, and what programs reading
+-- @\/exit-addresses@ expect.
+onlyIPv4 :: ExitAddress -> Maybe ExitAddress
+onlyIPv4 x | M.null (eaAddresses x) = Nothing
+           | otherwise              = Just x { eaResults6 = Nothing }
+
+-- | An entry with only its results over IPv6.
+onlyIPv6 :: ExitAddress -> Maybe ExitAddress
+onlyIPv6 x = do
+  results <- eaResults6 x
+  return x { eaPublished = tstPublished results, eaAddresses = M.empty }
 
 -- | Parse a single exit address entry. Return the result or 'throwError' in the
 -- monad if parsing fails.
@@ -224,14 +253,21 @@ parseExitAddress items =
     rid        <- decodeBase16RouterID =<< findArg (B.pack "ExitNode") items
     published  <- parseUTCTime         =<< findArg (B.pack "Published") items
     lastStatus <- parseUTCTime         =<< findArg (B.pack "LastStatus") items
-    addrs <- mapM parseAddr . filter ((B.pack "ExitAddress" ==) . iKey) $ items
-    return $! ExitAddress rid published lastStatus (M.fromList addrs)
+    addrs <- parseAddrs (B.pack "ExitAddress") inet_atoh
+    addrs6 <- parseAddrs (B.pack "ExitAddress6") inet_atoh6
+    results6 <- if M.null addrs6 then return Nothing else do
+      published6 <- parseUTCTime =<< findArg (B.pack "Published6") items
+      return . Just $! TestResults published6 addrs6
+    return $! ExitAddress rid published lastStatus addrs results6
   where
-    parseAddr Item { iArg = Just line } =
+    parseAddrs keyword parseAddr =
+      M.fromList `liftM` mapM (parseTest parseAddr)
+                              (filter ((keyword ==) . iKey) items)
+    parseTest parseAddr Item { iArg = Just line } =
       let (addr,testTime) = B.dropWhile isSpace `second` B.break isSpace line
       in prependError ("Failed parsing exit address item: " ++)
-                      (liftM2 (,) (inet_atoh addr) (parseUTCTime testTime))
-    parseAddr _ = throwError ("Failed parsing exit address item." ++)
+                      (liftM2 (,) (parseAddr addr) (parseUTCTime testTime))
+    parseTest _ _ = throwError ("Failed parsing exit address item." ++)
 
 -- | On startup, read the exit test results from the state directory. Return the
 -- results in ascending order of their fingerprints.
@@ -241,7 +277,12 @@ readExitAddresses stateDir =
                         (M.fromListWith merge `fmap` parseFile journalPath)
                         (M.fromListWith merge `fmap` parseFile storePath)
   where
-    merge new old = new { eaAddresses = (M.union `on` eaAddresses) new old }
+    merge new old = new { eaAddresses = (M.union `on` eaAddresses) new old
+                        , eaResults6 = mergeResults (eaResults6 new)
+                                                    (eaResults6 old) }
+    mergeResults (Just new) (Just old) = Just $! new
+      { tstAddresses = (M.union `on` tstAddresses) new old }
+    mergeResults new old = maybe old Just new
     parseFile fp = do
       let path = stateDir ++ fp
       file <- E.catch
@@ -272,8 +313,12 @@ replaceExitAddresses stateDir routers = do
 -- | Return an exit address entry if we have enough information to create one.
 mkExitAddress :: (RouterID, Router) -> Maybe ExitAddress
 mkExitAddress (rid,r) = do
-  t <- rtrTestResults r
-  return $! ExitAddress rid (tstPublished t) (rtrLastStatus r) (tstAddresses t)
+  let results = rtrTestResults r
+      results6 = rtrTestResults6 r
+  published <- (tstPublished `fmap` results) `mplus`
+               (tstPublished `fmap` results6)
+  return $! ExitAddress rid published (rtrLastStatus r)
+                        (maybe M.empty tstAddresses results) results6
 
 -- | Add an exit address entry to the journal. Return the entry's length in
 -- bytes.

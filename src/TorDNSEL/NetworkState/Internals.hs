@@ -88,7 +88,8 @@ import Data.Map (Map)
 import qualified Data.Set as S
 import Data.Set (Set)
 import Data.Time (UTCTime, getCurrentTime, diffUTCTime)
-import Data.Time.Clock.POSIX (POSIXTime, utcTimeToPOSIXSeconds)
+import Data.Time.Clock.POSIX
+  (POSIXTime, posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
 import Network.Socket (HostAddress, SockAddr, Socket, socketToHandle)
 import System.IO (Handle, IOMode(ReadWriteMode))
 import System.IO.Unsafe (unsafePerformIO)
@@ -339,7 +340,7 @@ handleMessage _net conf (NewExitAddress tested cookie address) = do
             Nothing -> log Info "Received cookie for unrecognized router " rid
                                 "; discarding."
             Just _
-             | ignoredAddress conf address ->
+             | ignoredAddress conf (Host4 address) ->
               log Info "Exit test through router " rid " port " port
                        " accepted from " (inet_htoa address) ", which \
                        \ExitTestIgnoreAddress excludes; ignoring it."
@@ -736,28 +737,35 @@ terminateExitTests testState = do
 -- | Merge a list of exit addresses from the store with the network state.
 mergeExitAddrsWithNetState :: [ExitAddress] -> NetworkState -> NetworkState
 mergeExitAddrsWithNetState = flip $ L.foldl' mergeAddr where
-  mergeAddr ns@NetworkState { nsAddrs = addrs, nsRouters = rtrs } (ExitAddress rid pub status exits) =
-    ns { nsAddrs = addrs', nsRouters = M.insert rid router' rtrs }
-    where
-      old = M.lookup rid rtrs
-      oldTests = old >>= rtrTestResults
-      oldExits = maybe M.empty tstAddresses oldTests
-      -- The file may hold more addresses than we'd accept now (written by a
-      -- version without the limit, say): keep the most recently seen.
-      exits' = keepLatestAddresses maxTestedAddresses
-                 (M.unionWith max oldExits exits)
-      dropped = M.keys (oldExits `M.difference` exits')
-      listenAddr = descListenAddr `fmap` (rtrDescriptor =<< old)
-      addrs' = flip (L.foldl' (\as a -> insertAddress a rid as)) (M.keys exits') $
-               L.foldl' (\as a -> deleteAddress a rid as) addrs
-                        (filter ((/= listenAddr) . Just) dropped)
-      tests' = TestResults (maybe pub (max pub . tstPublished) oldTests) exits'
-      router' = case old of
-        Nothing -> Router Nothing (Just $! tests') False status Nothing
-        Just r  -> r { rtrTestResults = Just $! tests' }
+  mergeAddr ns ea = merge (eaResults ea) . merge (eaResults6 ea) $ ns
+    where merge results = maybe id (mergeTestResults ea) results
+
+-- | Merge a router's stored exit test results over IPv4 or IPv6 with the
+-- network state.
+mergeTestResults
+  :: ExitIP a => ExitAddress -> TestResults a -> NetworkState -> NetworkState
+mergeTestResults ea (TestResults pub exits) ns =
+  setRoutersAt addrs' ns { nsRouters = M.insert rid router' (nsRouters ns) }
+  where
+    rid = eaRouterID ea
+    old = M.lookup rid (nsRouters ns)
+    oldTests = old >>= testResults
+    oldExits = maybe M.empty tstAddresses oldTests
+    -- The file may hold more addresses than we'd accept now (written by a
+    -- version without the limit, say): keep the most recently seen.
+    exits' = keepLatestAddresses maxTestedAddresses
+               (M.unionWith max oldExits exits)
+    dropped = M.keys (oldExits `M.difference` exits')
+    own = maybe [] descriptorAddresses (rtrDescriptor =<< old)
+    addrs' = flip (L.foldl' (\as a -> insertAddress a rid as)) (M.keys exits') $
+             L.foldl' (\as a -> deleteAddress a rid as) (routersAt ns)
+                      (filter (`notElem` own) dropped)
+    tests' = TestResults (maybe pub (max pub . tstPublished) oldTests) exits'
+    router' = setTestResults (Just $! tests') $ flip fromMaybe old $
+                newRouter { rtrLastStatus = eaLastStatus ea }
 
 -- | Keep the @n@ addresses seen most recently.
-keepLatestAddresses :: Int -> Map HostAddress UTCTime -> Map HostAddress UTCTime
+keepLatestAddresses :: Ord a => Int -> Map a UTCTime -> Map a UTCTime
 keepLatestAddresses n m
   | M.size m <= n = m
   | otherwise     = M.fromList . take n . L.sortBy (comparing (Down . snd)) $
@@ -779,8 +787,8 @@ maxTestedAddresses = 16
 
 -- | Should we record @addr@ as an exit address of this router? Yes if we
 -- already have it or have room for it.
-acceptTestedAddress :: Router -> HostAddress -> Bool
-acceptTestedAddress router addr = case rtrTestResults router of
+acceptTestedAddress :: ExitIP a => Router -> a -> Bool
+acceptTestedAddress router addr = case testResults router of
   Nothing -> True
   Just test -> addr `M.member` tstAddresses test ||
                M.size (tstAddresses test) < maxTestedAddresses
@@ -800,25 +808,25 @@ maxRoutersPerTestedAddress = 32
 -- | Is there room for this router at this address, as an exit address found
 -- by a test? Yes if it's already there, or fewer than
 -- 'maxRoutersPerTestedAddress' routers are.
-roomAtAddress :: NetworkState -> RouterID -> HostAddress -> Bool
-roomAtAddress ns rid addr = case M.lookup addr (nsAddrs ns) of
+roomAtAddress :: ExitIP a => NetworkState -> RouterID -> a -> Bool
+roomAtAddress ns rid addr = case M.lookup addr (routersAt ns) of
   Nothing   -> True
   Just rids -> rid `S.member` rids || S.size rids < maxRoutersPerTestedAddress
 
 -- | Update the network state with the results of an exit test. Return the
 -- updated router information.
 newExitAddress
-  :: UTCTime -> UTCTime -> Router -> RouterID -> HostAddress -> NetworkState
+  :: ExitIP a => UTCTime -> UTCTime -> Router -> RouterID -> a -> NetworkState
   -> (Router, NetworkState)
 newExitAddress tested published r rid addr s
-  | Just test <- rtrTestResults r
+  | Just test <- testResults r
   = results $ TestResults (tstPublished test `max` published)
                           (M.insert addr tested $ tstAddresses test)
   | otherwise = results $ TestResults published (M.singleton addr tested)
   where
-    results test = (id &&& s') r { rtrTestResults = Just $! test }
-    s' !r' = s { nsAddrs   = insertAddress addr rid (nsAddrs s)
-               , nsRouters = M.insert rid r' (nsRouters s) }
+    results test = (id &&& s') $ setTestResults (Just $! test) r
+    s' !r' = setRoutersAt (insertAddress addr rid (routersAt s))
+                           s { nsRouters = M.insert rid r' (nsRouters s) }
 
 -- | Update the network state with a new router descriptor.
 newDescriptor :: UTCTime -> NetworkState -> Descriptor -> NetworkState
@@ -829,55 +837,44 @@ newDescriptor now s !newD
   | publishedTooFarAhead now newD = s
   -- the descriptor we already have is newer than this one
   | Just oldD <- oldDesc, descPublished oldD > descPublished newD = s
-  | otherwise = s4 { nsAddrs6 = insertAddrs6 newD .
-                                maybe id deleteAddrs6 oldDesc $ nsAddrs6 s }
+  | otherwise = s { nsAddrs   = moveRouter (nsAddrs s)
+                  , nsAddrs6  = moveRouter (nsAddrs6 s)
+                  , nsRouters = alter' (Just . update) rid (nsRouters s) }
   where
-    s4 = newDescriptor4 now s newD
     rid = descRouterID newD
     oldDesc = rtrDescriptor =<< M.lookup rid (nsRouters s)
-    insertAddrs6 d m =
-      L.foldl' (\m' a -> insertAddress a rid m') m (descOrAddrs6 d)
-    deleteAddrs6 d m =
-      L.foldl' (\m' a -> deleteAddress a rid m') m (descOrAddrs6 d)
+    -- the addresses in the descriptor we had that aren't in this one
+    left :: ExitIP a => [a]
+    left = filter (`notElem` descriptorAddresses newD) $
+             maybe [] descriptorAddresses oldDesc
+    moveRouter :: ExitIP a => Map a (Set RouterID) -> Map a (Set RouterID)
+    moveRouter m =
+      L.foldl' (\m' a -> insertAddress a rid m')
+               (L.foldl' (\m' a -> deleteAddress a rid m') m left)
+               (descriptorAddresses newD)
+    update mbRouter =
+      let r = fromMaybe newRouter { rtrLastStatus = now } mbRouter
+      in r { rtrDescriptor   = Just newD
+           , rtrTestResults  = forgetLeft =<< rtrTestResults r
+           , rtrTestResults6 = forgetLeft =<< rtrTestResults6 r }
+    -- Test results from an address the router has left are out of date.
+    forgetLeft :: ExitIP a => TestResults a -> Maybe (TestResults a)
+    forgetLeft test
+      | null gone     = Just test
+      | M.null addrs' = Nothing
+      | otherwise     = Just $! test { tstAddresses = addrs' }
+      where gone = left
+            addrs' = L.foldl' (flip M.delete) (tstAddresses test) gone
 
--- | 'newDescriptor' for everything but the IPv6 addresses.
-newDescriptor4 :: UTCTime -> NetworkState -> Descriptor -> NetworkState
-newDescriptor4 now s !newD
-  -- we know about this router already, but we might not have its descriptor
-  | Just router <- M.lookup rid (nsRouters s)
-  = case rtrDescriptor router of
-      -- we have a descriptor, and therefore a possibly outdated address
-      Just oldD
-        -- the descriptor we already have is newer than this one
-        | descPublished oldD > descPublished newD -> s
-        -- address changed: delete old address, insert new address
-        | descListenAddr newD /= descListenAddr oldD ->
-            s { nsAddrs   = insertAddr newD . deleteAddr oldD . nsAddrs $ s
-              , nsRouters = updateRoutersTests (descListenAddr oldD) }
-        -- address hasn't changed: don't update addrs
-        | otherwise -> s { nsRouters = updateRouters }
-      -- we didn't have an address before: insert new address
-      _ -> s { nsAddrs   = insertAddr newD (nsAddrs s)
-             , nsRouters = updateRouters }
-  -- this is a new router: insert into routers and addrs
-  | otherwise = s { nsAddrs   = insertAddr newD (nsAddrs s)
-                  , nsRouters = insertRouters }
-  where
-    updateRouters =
-      adjust' (\r -> r { rtrDescriptor = Just newD }) rid (nsRouters s)
-    updateRoutersTests oldAddr =
-      adjust' (\r -> r { rtrDescriptor = Just newD
-                       , rtrTestResults = updateTests oldAddr r })
-              rid (nsRouters s)
-    updateTests oldAddr Router { rtrTestResults = Just test }
-      | not (M.null addrs') = Just $! test { tstAddresses = addrs' }
-      where addrs' = M.delete oldAddr (tstAddresses test)
-    updateTests _ _ = Nothing
-    insertRouters =
-      mapInsert' rid (Router (Just newD) Nothing False now Nothing) (nsRouters s)
-    insertAddr d = insertAddress (descListenAddr d) rid
-    deleteAddr d = deleteAddress (descListenAddr d) rid
-    rid = descRouterID newD
+-- | A router we know nothing about.
+newRouter :: Router
+newRouter = Router
+  { rtrDescriptor   = Nothing
+  , rtrTestResults  = Nothing
+  , rtrIsRunning    = False
+  , rtrLastStatus   = posixSecondsToUTCTime 0
+  , rtrConsensus6   = Nothing
+  , rtrTestResults6 = Nothing }
 
 -- | How far ahead of our clock, in seconds, a descriptor's published time may
 -- be (clocks differ).
@@ -903,10 +900,9 @@ newConsensus now rss s = L.foldl' (newRouterStatus now) s' rss
 -- | Update the network state with a new router status entry.
 newRouterStatus :: UTCTime -> NetworkState -> RouterStatus -> NetworkState
 newRouterStatus now s rs =
-  s { nsRouters = alter' (Just . maybe newRouter updateRouter)
+  s { nsRouters = alter' (Just . updateRouter . fromMaybe newRouter)
                          (rsRouterID rs) (nsRouters s) }
   where
-    newRouter = Router Nothing Nothing (rsIsRunning rs) now (rsORAddr6 rs)
     updateRouter r = r { rtrIsRunning = rsIsRunning rs, rtrLastStatus = now
                        , rtrConsensus6 = rsORAddr6 rs }
 
@@ -914,65 +910,61 @@ newRouterStatus now s rs =
 -- @maxRouterAge@ seconds ago and exit test results older than @maxExitTestAge@.
 expireOldInfo :: UTCTime -> NetworkState -> NetworkState
 expireOldInfo now s =
-  s { nsAddrs = addrs'', nsRouters = routers'', nsAddrs6 = addrs6' }
+  forgetTests (const isTestOld) s
+    { nsAddrs   = L.foldl' deleteAddrs (nsAddrs s) (M.toList oldRouters)
+    , nsAddrs6  = L.foldl' deleteAddrs (nsAddrs6 s) (M.toList oldRouters)
+    , nsRouters = routers' }
   where
-    addrs6' = L.foldl' deleteAddrs6 (nsAddrs6 s) (M.toList oldRouters)
-    deleteAddrs6 m (rid, r) =
-      L.foldl' (\m' a -> deleteAddress a rid m') m
-             (maybe [] descOrAddrs6 (rtrDescriptor r))
-    (addrs'',routers'') = M.mapAccumWithKey updateTests addrs' routers'
-    updateTests addrs rid r@Router { rtrDescriptor = d
-                                   , rtrTestResults = Just test }
-      | M.null oldExits    = (addrs, r)
-      | M.null recentExits = update Nothing
-      | otherwise          = update (Just $! test {tstAddresses = recentExits})
-      where
-        update test' = (recentAddrs, r { rtrTestResults = test' })
-        recentAddrs =
-          L.foldl' (\as addr -> deleteAddress addr rid as) addrs
-                 (M.keys $ maybe id (M.delete . descListenAddr) d oldExits)
-        (oldExits,recentExits) = M.partition isTestOld (tstAddresses test)
-    updateTests addrs _ r = (addrs, r)
     (oldRouters,routers') = M.partition isRouterOld (nsRouters s)
-    addrs' = L.foldl' deleteAddrs (nsAddrs s) (M.toList oldRouters)
     isRouterOld r = now `diffUTCTime` rtrLastStatus r > maxRouterAge
     isTestOld tested = now `diffUTCTime` tested > maxExitTestAge
-    deleteAddrs addrs (rid,r) =
-      maybe id (\d -> deleteAddress (descListenAddr d) rid) (rtrDescriptor r) .
-      maybe id (deleteExitAddresses rid) (rtrTestResults r) $ addrs
-    deleteExitAddresses rid test addrs =
-      L.foldl' (\as addr -> deleteAddress addr rid as) addrs
-             (M.keys $ tstAddresses test)
+    deleteAddrs :: ExitIP a => Map a (Set RouterID) -> (RouterID, Router)
+                -> Map a (Set RouterID)
+    deleteAddrs addrs (rid,r) = L.foldl' (\as a -> deleteAddress a rid as) addrs $
+      maybe [] descriptorAddresses (rtrDescriptor r) ++
+      maybe [] (M.keys . tstAddresses) (testResults r)
     maxRouterAge = 24 * 60 * 60
     maxExitTestAge = 24 * 60 * 60
 
 -- | Is this an address exit tests may not show a router exiting from
 -- (@ExitTestIgnoreAddress@)?
-ignoredAddress :: NetworkStateManagerConfig -> HostAddress -> Bool
-ignoredAddress conf addr = matchesAny (nsmcfExitTestIgnore conf) (Host4 addr)
+ignoredAddress :: NetworkStateManagerConfig -> HostAddressAny -> Bool
+ignoredAddress conf = matchesAny (nsmcfExitTestIgnore conf)
 
 -- | Forget the addresses exit tests showed routers exiting from that match
 -- the predicate. A router's descriptor address stays, even if it matches.
-forgetTestedAddresses :: (HostAddress -> Bool) -> NetworkState -> NetworkState
-forgetTestedAddresses forget s = s { nsAddrs = addrs', nsRouters = routers' }
+forgetTestedAddresses :: (HostAddressAny -> Bool) -> NetworkState -> NetworkState
+forgetTestedAddresses forget = forgetTests (const . forget)
+
+-- | 'forgetTestedAddresses', given each address and when it was last seen.
+forgetTests :: (HostAddressAny -> UTCTime -> Bool) -> NetworkState -> NetworkState
+forgetTests forget s =
+  s { nsAddrs = addrs', nsAddrs6 = addrs6', nsRouters = routers'' }
   where
-    (addrs', routers') = M.mapAccumWithKey update (nsAddrs s) (nsRouters s)
-    update addrs rid r@Router { rtrDescriptor = d, rtrTestResults = Just test }
-      | M.null gone = (addrs, r)
-      | otherwise   = (addrs'', r { rtrTestResults = test' })
-      where
-        (gone, kept) = M.partitionWithKey (const . forget) (tstAddresses test)
-        test' | M.null kept = Nothing
-              | otherwise   = Just $! test { tstAddresses = kept }
-        addrs'' = L.foldl' (\as a -> deleteAddress a rid as) addrs
-                    (M.keys $ maybe id (M.delete . descListenAddr) d gone)
-    update addrs _ r = (addrs, r)
+    (addrs', routers')    = M.mapAccumWithKey update (nsAddrs s) (nsRouters s)
+    (addrs6', routers'')  = M.mapAccumWithKey update (nsAddrs6 s) routers'
+    update :: ExitIP a => Map a (Set RouterID) -> RouterID -> Router
+           -> (Map a (Set RouterID), Router)
+    update addrs rid r = case testResults r of
+      Just test | not (M.null gone) ->
+          (addrs'', setTestResults test' r)
+        where
+          (gone, kept) = M.partitionWithKey (forget . toHostAddress)
+                                            (tstAddresses test)
+          test' | M.null kept = Nothing
+                | otherwise   = Just $! test { tstAddresses = kept }
+          own = maybe [] descriptorAddresses (rtrDescriptor r)
+          addrs'' = L.foldl' (\as a -> deleteAddress a rid as) addrs
+                      (filter (`notElem` own) (M.keys gone))
+      _ -> (addrs, r)
 
 -- | How many addresses exit tests have shown routers exiting from.
 testedAddresses :: NetworkState -> Int
-testedAddresses ns = sum [ M.size (tstAddresses t)
-                         | r <- M.elems (nsRouters ns)
-                         , Just t <- [rtrTestResults r] ]
+testedAddresses ns = sum [ size (rtrTestResults r) + size (rtrTestResults6 r)
+                         | r <- M.elems (nsRouters ns) ]
+  where
+    size :: Maybe (TestResults a) -> Int
+    size = maybe 0 (M.size . tstAddresses)
 
 -- | Add a new router associated with an address to the address map.
 insertAddress :: Ord a => a -> RouterID -> Map a (Set RouterID)

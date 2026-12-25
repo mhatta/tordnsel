@@ -265,8 +265,8 @@ renderMetrics version s start now ns = B.pack . unlines $ concat
       [("", fromIntegral . length $
               filter (descriptorAcceptsDestination anyDestination) listed)]
   , metric "tordnsel_exit_addresses" "gauge"
-      "Addresses listed as exit addresses, by family (IPv4 from descriptors \
-      \and exit tests, IPv6 from descriptors)."
+      "Addresses listed as exit addresses (from descriptors and exit \
+      \tests), by family."
       [ ("{family=\"ipv4\"}",
           fromIntegral . length $ exitAddressesTo now ns anyDestination)
       , ("{family=\"ipv6\"}",
@@ -279,17 +279,19 @@ renderMetrics version s start now ns = B.pack . unlines $ concat
       | (name, is) <- [ ("same", SameAddress6), ("other", OtherAddress6)
                       , ("none", NoAddress6) ] ]
   , metric "tordnsel_tested_exit_addresses" "gauge"
-      "Exit addresses found by our exit tests."
-      [("", sum [ fromIntegral (M.size (tstAddresses t))
-                | r <- M.elems routers, Just t <- [rtrTestResults r] ])]
+      "Exit addresses found by our exit tests, by family."
+      [ ("{family=\"ipv4\"}", sum [ tested t | r <- M.elems routers
+                                 , Just t <- [rtrTestResults r] ])
+      , ("{family=\"ipv6\"}", sum [ tested t | r <- M.elems routers
+                                 , Just t <- [rtrTestResults6 r] ]) ]
   , metric "tordnsel_complex_exit_policies" "gauge"
       "Relays whose exit policy is too complex to evaluate exactly, and \
       \which are counted as exits to be safe."
       [("", count descPolicyTooComplex)]
   , metric "tordnsel_max_relays_per_exit_address" "gauge"
       "The most relays exiting from any one address."
-      [("", fromIntegral . maximum . (0 :) . map S.size . M.elems $
-              nsAddrs ns)]
+      [("", fromIntegral . maximum . (0 :) . map S.size $
+              M.elems (nsAddrs ns) ++ M.elems (nsAddrs6 ns))]
   ]
   where
     routers = nsRouters ns
@@ -299,6 +301,8 @@ renderMetrics version s start now ns = B.pack . unlines $ concat
     ipv6Exits = [ consensus6 r | r <- M.elems routers, rtrIsRunning r
                                , Just d <- [listedDescriptor now ns r]
                                , descExits6 d ]
+    tested :: TestResults a -> Integer
+    tested = fromIntegral . M.size . tstAddresses
     count p = fromIntegral . length $ filter p descs
     counter name help v = metric name "counter" help [("", v)]
     metric :: String -> String -> String -> [(String, Integer)] -> [String]

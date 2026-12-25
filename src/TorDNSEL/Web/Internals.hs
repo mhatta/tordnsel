@@ -109,7 +109,8 @@ import TorDNSEL.Directory (Descriptor(..), encodeBase16RouterID)
 import TorDNSEL.ExitList
 import TorDNSEL.Log
 import TorDNSEL.NetworkState
-import TorDNSEL.NetworkState.Storage (mkExitAddress, renderExitAddress)
+import TorDNSEL.NetworkState.Storage
+  (mkExitAddress, renderExitAddress, onlyIPv4, onlyIPv6)
 import TorDNSEL.NetworkState.Types
 import TorDNSEL.RateLimit
 import TorDNSEL.Util
@@ -396,14 +397,13 @@ tooManyRequests = resp { respHeaders =
 -- Caching the bulk lists
 
 -- | Requests whose answers depend on nothing but the network state, the time
--- and the request itself: @\/exit-addresses@, and @\/torbulkexitlist@ with
+-- and the request itself: @\/exit-addresses@ and @\/torbulkexitlist@, with
 -- or without parameters. Working one out takes a pass over every router, so
 -- we keep it for a while rather than redo it for every client.
 cacheable :: Request -> Bool
 cacheable req =
   reqMethod req `elem` [B.pack "GET", B.pack "HEAD"] &&
-  (reqPath req == B.pack "/torbulkexitlist" ||
-   (reqPath req == B.pack "/exit-addresses" && null (reqQuery req)))
+  reqPath req `elem` [B.pack "/torbulkexitlist", B.pack "/exit-addresses"]
 
 -- | How long, in seconds, we keep an answer from 'cacheable' while the
 -- network state stays the same. (The answers change with time too: routers
@@ -418,9 +418,11 @@ bulkCacheTTL = 60
 bulkCacheSize :: Int
 bulkCacheSize = 256
 
--- | The key we keep an answer under: the path and the query parameters.
+-- | The key we keep an answer under: the path and the query parameters. Ones
+-- we don't know don't change the answer, so they're no way around the cache.
 cacheKey :: Request -> (ByteString, [(ByteString, ByteString)])
-cacheKey req = (reqPath req, reqQuery req)
+cacheKey req = (reqPath req, filter ((`elem` known) . fst) (reqQuery req))
+  where known = map B.pack ["ip", "port", "family"]
 
 -- | The answers we keep, by 'cacheKey': the network state each was worked
 -- out from, when, and the answer (to @GET@).
@@ -457,7 +459,7 @@ cachedResponse now ns req answer = do
       -- Make room for one more answer to a request with parameters, by
       -- dropping the oldest.
       evict c
-        | null (reqQuery req) || M.size withParams < bulkCacheSize = c
+        | null (snd key) || M.size withParams < bulkCacheSize = c
         | otherwise = M.delete (fst (L.minimumBy (comparing age) (M.toList withParams))) c
         where withParams = M.filterWithKey (\(_, q) _ -> not (null q)) c
               age (_, (_, made, _)) = made
@@ -700,8 +702,7 @@ handleRequest conf now ns peerAddr localAddr req
                           descRouterID
           -- Where the address comes from: the relay's descriptor, or only
           -- an exit test through it (which an exit can answer from an
-          -- address not its own: see the man page). IPv6 addresses only
-          -- come from descriptors.
+          -- address not its own: see the man page).
           (exits, source, isTest) = case qAddr of
             Host4 a ->
               ( [ d | d <- listedRoutersExitingFrom now ns a
@@ -712,7 +713,9 @@ handleRequest conf now ns peerAddr localAddr req
             Host6 a ->
               ( [ d | d <- listedRoutersExitingFrom6 now ns a
                     , descriptorAcceptsDestination6 DestAny6 d ]
-              , const (B.pack "descriptor")
+              , \d -> if maybe False (fromDescriptor6 ns a)
+                              (M.lookup (descRouterID d) (nsRouters ns))
+                        then B.pack "descriptor" else B.pack "exit-test"
               , a == testAddress6' )
       return . jsonResponse cacheLong $ JObject
         [ (B.pack "query", JString $ B.pack "exit")
@@ -735,11 +738,7 @@ handleRequest conf now ns peerAddr localAddr req
            [ (B.pack "IsTor", JBool isTor)
            , (B.pack "IP", JString . B.pack $ showSockAddrHost clientAddr) ]
     route "/torbulkexitlist" = either badRequest id $ do
-      family <- case lookup (B.pack "family") params of
-        Nothing -> return Nothing
-        Just f | f `elem` map B.pack ["4", "6", "any"] -> return (Just f)
-        Just _ -> Left (400, B.pack "Bad Request",
-                        B.pack "parameter \"family\" must be 4, 6 or any")
+      family <- familyParam
       port <- case lookup (B.pack "port") params of
         Nothing -> return 80
         Just _  -> portParam "port"
@@ -747,9 +746,9 @@ handleRequest conf now ns peerAddr localAddr req
         -- Without "ip", IPv4 addresses only unless asked otherwise, as
         -- check.torproject.org's list, which clients parse.
         Nothing -> return $ case family of
-          Just f | f == B.pack "6"   -> all6
-                 | f == B.pack "any" -> all4 ++ all6
-          _ -> all4
+          Just "6"   -> all6
+          Just "any" -> all4 ++ all6
+          _          -> all4
         Just _ -> do
           dAddr <- anyAddrParam "ip"
           return $ case dAddr of
@@ -758,9 +757,16 @@ handleRequest conf now ns peerAddr localAddr req
             Host6 _ -> map (B.pack . inet_htoa6) $
                          exitAddressesTo6 now ns (DestPort6 port)
       return . textResponse 200 cacheLong $ B.unlines addrs
-    route "/exit-addresses" =
-      textResponse 200 cacheLong . B.concat . map renderExitAddress .
-        mapMaybe mkExitAddress . M.toList $ nsRouters ns
+    route "/exit-addresses" = either badRequest id $ do
+      family <- familyParam
+      -- Likewise IPv4 only by default. (IPv6 results are on lines of their
+      -- own, but the programs that read this were written before them.)
+      let wanted = case family of
+            Just "6"   -> onlyIPv6
+            Just "any" -> Just
+            _          -> onlyIPv4
+      return . textResponse 200 cacheLong . B.concat . map renderExitAddress .
+        mapMaybe (\r -> wanted =<< mkExitAddress r) . M.toList $ nsRouters ns
     route _ = errorResponse 404 "Not Found" "no such resource"
 
     all4 = map (B.pack . inet_htoa) $ exitAddressesTo now ns anyDestination
@@ -804,6 +810,11 @@ handleRequest conf now ns peerAddr localAddr req
           Right a                 -> Right (Host6 a)
           Left _                  -> bad
         else either (const bad) (Right . Host4) (inet_atoh v)
+    familyParam = case B.unpack `fmap` lookup (B.pack "family") params of
+      Just f | f `notElem` ["4", "6", "any"] ->
+                 Left (400, B.pack "Bad Request",
+                       B.pack "parameter \"family\" must be 4, 6 or any")
+      f -> Right f
     portParam k = do
       v <- textParam k
       unless (B.all isDigit v && B.length v <= 5) $ portError k
@@ -844,8 +855,9 @@ handleRequest conf now ns peerAddr localAddr req
       , ""
       , "IP may be an IPv4 or an IPv6 address. An IPv6 exit address can only"
       , "reach IPv6 destinations, and only the port matters for those."
-      , "  GET /exit-addresses"
-      , "      Results of active exit tests." ]
+      , "  GET /exit-addresses[?family=4|6|any]"
+      , "      Results of active exit tests; those over IPv4 only, unless"
+      , "      family says otherwise." ]
 
 -- | The address of the client a request is from. That's the address of the
 -- connection, unless it comes from a reverse proxy we trust: then it's the

@@ -41,7 +41,7 @@ networkState = NetworkState
   , nsAddrs6 = M.empty
   , nsRequireConsensus6 = False }
   where
-    router d = Router (Just d) Nothing True (utc now) Nothing
+    router d = Router (Just d) Nothing True (utc now) Nothing Nothing
     utc = posixSecondsToUTCTime
     policyA = [ Rule Reject 0 0 25 25, Rule Accept 0 0 0 65535 ]
     policyC = [ Rule Accept (ip "198.51.100.0") 0xffffff00 0 65535

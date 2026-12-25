@@ -27,7 +27,7 @@ import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Network.Socket
   ( socketPair, Family(AF_UNIX, AF_INET), SocketType(Stream), socketToHandle
   , socket, bind, listen, connect, close, getSocketName, SockAddr(..)
-  , defaultProtocol )
+  , defaultProtocol, HostAddress )
 import qualified Network.Socket.ByteString as NSB
 import Control.Concurrent (threadDelay)
 import System.Directory (getTemporaryDirectory, removeFile)
@@ -54,7 +54,7 @@ import TorDNSEL.NetworkState.Internals
   , maxTestedAddresses, mergeExitAddrsWithNetState )
 import TorDNSEL.NetworkState.Storage.Internals
   ( ExitAddress(..), renderExitAddress, readExitAddresses, replaceExitAddresses
-  , storePath )
+  , storePath, journalPath )
 import System.Directory (createDirectory, removeDirectoryRecursive)
 import TorDNSEL.NetworkState.Types
 import TorDNSEL.TorControl.Internals
@@ -202,17 +202,19 @@ exitTestCookies = TestCase $ do
   let t = posixSecondsToUTCTime 0
       router n = Router Nothing (Just $ TestResults t
                    (M.fromList [(fromIntegral a, t) | a <- [1 .. n]])) True t
-                        Nothing
-  acceptTestedAddress (Router Nothing Nothing True t Nothing) 7 @? "first address refused"
-  acceptTestedAddress (router (maxTestedAddresses - 1)) 1000 @? "room refused"
-  not (acceptTestedAddress (router maxTestedAddresses) 1000) @? "over the cap"
-  acceptTestedAddress (router maxTestedAddresses) 1 @? "known address refused"
+                        Nothing Nothing
+      accept r a = acceptTestedAddress r (a :: HostAddress)
+  accept (Router Nothing Nothing True t Nothing Nothing) 7
+    @? "first address refused"
+  accept (router (maxTestedAddresses - 1)) 1000 @? "room refused"
+  not (accept (router maxTestedAddresses) 1000) @? "over the cap"
+  accept (router maxTestedAddresses) 1 @? "known address refused"
   -- stored results with more addresses than that (written before the limit,
   -- say) are cut down to the most recent when loaded
   let rid = ridA
       stored = ExitAddress rid t t (M.fromList
                  [ (fromIntegral a, posixSecondsToUTCTime (fromIntegral a))
-                 | a <- [1 .. 3 * maxTestedAddresses] ])
+                 | a <- [1 .. 3 * maxTestedAddresses] ]) Nothing
       loaded = mergeExitAddrsWithNetState [stored] emptyNetworkState
       kept = maybe [] (M.keys . tstAddresses) $
                rtrTestResults =<< M.lookup rid (nsRouters loaded)
@@ -226,11 +228,38 @@ exitTestCookies = TestCase $ do
   _ <- replaceExitAddresses dirFile (nsRouters loaded)
   [ea] <- readExitAddresses dirFile
   (eaRouterID ea, M.keys (eaAddresses ea)) @=? (rid, kept)
-  let one r a = ExitAddress r t t (M.singleton a t)
+  let one r a = ExitAddress r t t (M.singleton a t) Nothing
   B.writeFile (dirFile ++ storePath) . B.concat . map renderExitAddress $
     [one ridC 3, one ridA 1, one ridB 2]
   back <- readExitAddresses dirFile
   L.sort [ridA, ridB, ridC] @=? map eaRouterID back
+  -- results over IPv6 go in the same entries, on lines of their own; a
+  -- router may have those only
+  let a6 = (0x20010db8, 0, 0, 0x99)
+      t1 = posixSecondsToUTCTime 86400
+      t2 = posixSecondsToUTCTime 90000
+      both = (one ridA 1) { eaResults6 = Just (TestResults t1 (M.singleton a6 t2)) }
+      only6 = ExitAddress ridB t1 t2 M.empty
+                (Just (TestResults t1 (M.singleton a6 t2)))
+      ns = mergeExitAddrsWithNetState [both, only6] emptyNetworkState
+  [ "ExitNode 6161616161616161616161616161616161616161"
+    , "Published 1970-01-01 00:00:00", "LastStatus 1970-01-01 00:00:00"
+    , "ExitAddress 0.0.0.1 1970-01-01 00:00:00"
+    , "Published6 1970-01-02 00:00:00"
+    , "ExitAddress6 2001:db8::99 1970-01-02 01:00:00" ]
+    @=? B.lines (renderExitAddress both)
+  _ <- replaceExitAddresses dirFile (nsRouters ns)
+  back6 <- readExitAddresses dirFile
+  [both, only6] @=? back6
+  (S.fromList [ridA, ridB], [1]) @=?
+    (maybe S.empty id (M.lookup a6 (nsAddrs6 ns)), M.keys (nsAddrs ns))
+  -- the journal's results are added to the store's
+  let b6 = (0x20010db8, 0, 0, 0x98)
+      later = only6 { eaResults6 = Just (TestResults t2 (M.singleton b6 t2)) }
+  B.writeFile (dirFile ++ journalPath) (renderExitAddress later)
+  journaled <- readExitAddresses dirFile
+  [Just (TestResults t2 (M.fromList [(a6, t2), (b6, t2)]))]
+    @=? [eaResults6 e | e <- journaled, eaRouterID e == ridB]
   removeDirectoryRecursive dirFile
 
 -- | One host can't take all the exit test listener's handlers: past the

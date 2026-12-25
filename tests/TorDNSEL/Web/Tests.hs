@@ -19,7 +19,7 @@ import qualified Data.Map as M
 import Data.Time.Clock.POSIX (getPOSIXTime, posixSecondsToUTCTime)
 import Network.Socket
   ( socket, Family(AF_INET), SocketType(Stream), SockAddr(..), bind, listen
-  , connect, getSocketName, close )
+  , connect, getSocketName, close, HostAddress6 )
 import qualified Network.Socket.ByteString as NSB
 import System.Timeout (timeout)
 import Test.HUnit (Test(..), (@=?), (@?), (@?=))
@@ -30,7 +30,7 @@ import TorDNSEL.ConnLimit
 import TorDNSEL.Directory.Internals
   (RouterID(..), Rule(..), RuleType(..), PortPolicy(..), mkDescriptor, withIPv6)
 import TorDNSEL.ExitList
-import TorDNSEL.NetworkState.Internals (newDescriptor)
+import TorDNSEL.NetworkState.Internals (newDescriptor, newExitAddress)
 import TorDNSEL.Fixtures
 import TorDNSEL.RateLimit (emptyRateLimiter)
 import TorDNSEL.Util
@@ -128,7 +128,7 @@ bulkCaching = do
   True  @=? cacheable bulk
   True  @=? cacheable (req "/exit-addresses")
   True  @=? cacheable (req "/torbulkexitlist?ip=1.2.3.4&port=80")
-  False @=? cacheable (req "/exit-addresses?x=1")
+  True  @=? cacheable (req "/exit-addresses?x=1")
   False @=? cacheable (req "/api/v1/exit?ip=1.2.3.4")
   r1 <- cachedResponse 1000 ns1 bulk (answer "first")
   -- the same state, soon after: the kept answer
@@ -435,6 +435,33 @@ endpoints = do
     body (get6 "/torbulkexitlist?ip=2001:db8::1&port=443" client)
   "" @=? body (get6 "/torbulkexitlist?ip=2001:db8::1&port=80" client)
   400 @=? status (get6 "/torbulkexitlist?family=5" client)
+  -- an exit address found by a test over IPv6: /exit-addresses keeps to IPv4
+  -- unless asked, too
+  let tested6 = snd $ newExitAddress (posixSecondsToUTCTime (now - 60))
+                  (posixSecondsToUTCTime (now - 3600))
+                  (maybe (error "no router") id (M.lookup ridD (nsRouters ns6)))
+                  ridD ((0x20010db8, 0, 0, 0x15) :: HostAddress6) ns6
+      get6t path = body $ handleRequest conf now tested6 client local
+        (maybe (error "bad request") id $
+           parseRequest (B.concat ["GET ", path, " HTTP/1.1"]))
+      entry6 = "ExitNode 6464646464646464646464646464646464646464\n\
+               \Published 2027-01-15 07:00:00\n\
+               \LastStatus 2027-01-15 08:00:00\n"
+      result6 = "ExitAddress6 2001:db8::15 2027-01-15 07:59:00\n"
+  body (get' "/exit-addresses" client) @=? get6t "/exit-addresses"
+  body (get' "/exit-addresses" client) @=? get6t "/exit-addresses?family=4"
+  B.concat [entry6, "Published6 2027-01-15 07:00:00\n", result6] @=?
+    get6t "/exit-addresses?family=6"
+  body (get' "/exit-addresses" client) `B.isPrefixOf`
+    get6t "/exit-addresses?family=any" @? "IPv4 results with family=any"
+  result6 `B.isSuffixOf` get6t "/exit-addresses?family=any"
+    @? "IPv6 results with family=any"
+  "\"source\":\"exit-test\"" `B.isInfixOf` get6t "/api/v1/exit?ip=2001:db8::15"
+    @? "source of a tested address"
+  "\"source\":\"descriptor\"" `B.isInfixOf` get6t "/api/v1/exit?ip=2001:db8::14"
+    @? "source of an advertised address"
+  "10.0.0.11\n10.0.0.13\n10.0.0.99\n" @=? get6t "/torbulkexitlist"
+  "2001:db8::14\n2001:db8::15\n" @=? get6t "/torbulkexitlist?family=6"
   -- an IPv4-mapped address is the IPv4 address
   "\"ip\":\"10.0.0.11\"" `B.isInfixOf`
     body (get6 "/api/v1/exit?ip=::ffff:10.0.0.11" client)
@@ -503,7 +530,8 @@ endpoints = do
     , "tordnsel_exit_addresses{family=\"ipv6\"} 0"
     , "tordnsel_ipv6_exits{consensus=\"same\"} 0"
     , "tordnsel_ipv6_exits{consensus=\"none\"} 0"
-    , "tordnsel_tested_exit_addresses 1"
+    , "tordnsel_tested_exit_addresses{family=\"ipv4\"} 1"
+    , "tordnsel_tested_exit_addresses{family=\"ipv6\"} 0"
     , "tordnsel_complex_exit_policies 0"
     , "# TYPE tordnsel_dns_responses_total counter" ]
   -- one address per router in the fixture
