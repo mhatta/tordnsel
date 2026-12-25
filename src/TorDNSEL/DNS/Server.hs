@@ -20,6 +20,7 @@ module TorDNSEL.DNS.Server (
   , reconfigureDNSServer
   , terminateDNSServer
   , ttl
+  , maxTCPConnections
   ) where
 
 import TorDNSEL.DNS.Server.Internals

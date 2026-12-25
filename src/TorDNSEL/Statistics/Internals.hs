@@ -148,8 +148,11 @@ startStatsServer listenSock = do
 
   return $ StatsServer (writeChan statsChan) statsServerTid
   where
-    maxStatsHandlers = 32
     handlerTimeout = 10 * 10^6
+
+-- | The most connections to the statistics socket at once.
+maxStatsHandlers :: Int
+maxStatsHandlers = 32
 
 -- | Fork the listener thread.
 forkListener :: Chan StatsMessage -> Socket -> QSem -> IO ThreadId

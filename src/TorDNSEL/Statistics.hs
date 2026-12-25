@@ -21,6 +21,7 @@ module TorDNSEL.Statistics (
   , incrementHTTPRequests
   , incrementHTTPLimited
   , currentMetrics
+  , maxStatsHandlers
   ) where
 
 import TorDNSEL.Statistics.Internals

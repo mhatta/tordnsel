@@ -17,6 +17,7 @@ module TorDNSEL.Web (
   , startWebServer
   , reconfigureWebServer
   , terminateWebServer
+  , maxWebHandlers
   ) where
 
 import TorDNSEL.Web.Internals

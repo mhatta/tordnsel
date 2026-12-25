@@ -24,8 +24,11 @@ import Test.HUnit (Test(..), (@=?))
 
 import TorDNSEL.Config.Internals
 import TorDNSEL.AddressPattern (AddressPattern(..))
-import TorDNSEL.Main (supplementaryGroups)
+import TorDNSEL.DNS.Server (maxTCPConnections)
+import TorDNSEL.Main
+  (supplementaryGroups, reservedFileDesc, testClientLimit)
 import TorDNSEL.Util (hush, htonl)
+import TorDNSEL.Web (maxWebHandlers)
 
 tests = TestList . map TestCase $
   [ Just config @=? hush (parseConfigFile configFile)
@@ -79,6 +82,17 @@ tests = TestList . map TestCase $
       @=? map (fmap cfHTTPRateLimit . hush . makeConfig)
               [ config, M.insert "httpratelimit" "0" config
               , M.insert "httpratelimit" "-1" config ]
+  -- file descriptors: exit tests leave enough for every connection the
+  -- servers may have open, but get some however few there are
+  , Just True @=? fmap (\c -> reservedFileDesc c > toInteger maxTCPConnections &&
+                              2 * testClientLimit 4096 c + reservedFileDesc c <= 4096)
+                       (hush (makeConfig config))
+  , Just (1 + toInteger maxWebHandlers)
+      @=? do without <- hush (makeConfig config)
+             with <- hush . makeConfig $
+                       M.insert "httplistenaddress" "127.0.0.1:8080" config
+             return $ reservedFileDesc with - reservedFileDesc without
+  , Just 16 @=? fmap (testClientLimit 128) (hush (makeConfig config))
   , Nothing @=? fmap cfExitTestIgnoreAddresses (hush . makeConfig $
                   M.insert "exittestignoreaddress" "not-an-address" config) ]
 

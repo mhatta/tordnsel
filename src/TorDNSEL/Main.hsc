@@ -25,7 +25,6 @@ module TorDNSEL.Main (
   -- * Constants
     minFileDesc
   , maxFileDesc
-  , extraFileDesc
 
   -- * Top level functionality
   , StaticState(..)
@@ -55,6 +54,8 @@ module TorDNSEL.Main (
   , daemonize
 
   -- * Helpers
+  , reservedFileDesc
+  , testClientLimit
   , setMaxOpenFiles
   , checkDirectory
   , checkLogTarget
@@ -148,9 +149,48 @@ maxFileDesc :: Integer
 maxFileDesc = 16384
 
 -- | Number of file descriptors the process might need for everything but exit
--- tests.
-extraFileDesc :: Integer
-extraFileDesc = 96
+-- tests, given its config: all the connections the servers may have open at
+-- once, their listening sockets, and what we need ourselves.
+reservedFileDesc :: Config -> Integer
+reservedFileDesc conf = ourselves + stats + dns + web + testListeners
+  where
+    -- standard streams, log, syslog, random device, control connection,
+    -- storage, reconfigure socket, and the runtime system's own (a few for
+    -- each core)
+    ourselves = 64
+    stats = 1 + fromIntegral maxStatsHandlers
+    dns = 2 * len (cfDNSListenAddress conf) + fromIntegral maxTCPConnections
+    web | null (cfHTTPListenAddress conf) = 0
+        | otherwise = len (cfHTTPListenAddress conf) +
+                      fromIntegral maxWebHandlers
+    testListeners =
+      maybe 0 (len . snd . tcfTestListenAddress) (cfTestConfig conf)
+    len = toInteger . length
+
+-- | How many exit tests, and how many connections to our exit test listeners,
+-- there may be at once, given the number of file descriptors available. Each
+-- takes one. When there are too few for everything, exit tests still get
+-- some: the servers rarely use all of theirs.
+testClientLimit :: Integer -> Config -> Integer
+testClientLimit available conf =
+  max minTestClients ((available - reservedFileDesc conf) `div` 2)
+
+-- | The fewest exit tests at once we make do with.
+minTestClients :: Integer
+minTestClients = 16
+
+-- | Warn if the limit on file descriptors is too low for everything we may
+-- have open at once.
+checkFileDescLimit :: StaticState -> Config -> IO ()
+checkFileDescLimit static conf = when (available < needed) $
+  log Warn "We may open only " available " files and sockets at once, but "
+           "with this configuration we might need " needed ". If all are in "
+           "use, new connections fail. Raise the limit (LimitNOFILE in the "
+           "systemd unit, or ulimit -n)."
+  where
+    available = availableFileDesc static
+    needed = reservedFileDesc conf +
+             maybe 0 (const $ 2 * minTestClients) (cfTestConfig conf)
 
 --------------------------------------------------------------------------------
 -- Top level functionality
@@ -381,6 +421,7 @@ runMainThread static initTestListeners (initDNSListener, initDNSTCPListener)
     let cleanup = terminateReconfigServer Nothing initReconfig
     stats <- startStatsServer (statsSocket static) `E.onException` cleanup
     let cleanup' = cleanup >> terminateStatsServer Nothing stats
+    checkFileDescLimit static initConf
     netState <- initializeNetworkStateManager static
                   (mkExitTestConfig static initTestListeners initConf) initConf
       `E.onException` cleanup'
@@ -453,6 +494,7 @@ handleMessage _ static conf s (Reconfigure reconf) = flip runStateT s $ do
             terminateProcess Can'tCreate static s Nothing
 
       reconfigureOrRestartLogger newConf'
+      liftIO $ checkFileDescLimit static newConf'
       reconfigureListenersAndNetworkStateManager static newConf' errorRespond
       reconfigureDNSListenerAndServer static conf newConf' errorRespond
       reconfigureHTTPListenerAndServer static conf newConf' errorRespond
@@ -584,7 +626,7 @@ mkExitTestConfig :: StaticState -> Map SockAddr (Maybe Socket) -> Config
 mkExitTestConfig static testListeners conf testConf =
   ExitTestConfig
     { etcfListeners = testListeners
-    , etcfConcClientLimit = (availableFileDesc static - extraFileDesc) `div` 2
+    , etcfConcClientLimit = testClientLimit (availableFileDesc static) conf
     , etcfGetRandBytes = randBytes $ randomHandle static
     , etcfTorSocksAddr = cfTorSocksAddress conf
     , etcfTestAddress = fst $ tcfTestDestinationAddress testConf

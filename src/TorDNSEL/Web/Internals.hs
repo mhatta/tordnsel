@@ -56,6 +56,7 @@ module TorDNSEL.Web.Internals (
   , startWebServer
   , reconfigureWebServer
   , terminateWebServer
+  , maxWebHandlers
 
   -- * Requests and responses
   , Request(..)
@@ -180,7 +181,7 @@ startWebServer :: WebConfig -> IO WebServer
 startWebServer initConf = do
   log Info "Starting web server."
   chan <- newMsgChan
-  sem <- newQSem maxHandlers
+  sem <- newQSem maxWebHandlers
   limiter <- newIORef emptyRateLimiter
   tid <- forkLinkIO $ do
     setTrapExit $ (writeMsgChan chan .) . Exit
@@ -209,7 +210,7 @@ startWebServer initConf = do
               -- less time to send their request, so that ones that hold
               -- connections open without sending anything are let go
               -- sooner.
-              busy = 2 * M.size (handlers s) > maxHandlers
+              busy = 2 * M.size (handlers s) > maxWebHandlers
               waitForHead | busy      = busyHeadTimeout
                           | otherwise = headTimeout
               -- ... and less time in all, so that ones that don't read
@@ -291,10 +292,13 @@ startWebServer initConf = do
 
   return $ WebServer (writeMsgChan chan) tid
   where
-    maxHandlers = 128
     maxPerClient = 8
     handlerTimeout = 10 * 10^(6 :: Int)
     busyHandlerTimeout = 5 * 10^(6 :: Int)
+
+-- | The most clients the web server serves at once.
+maxWebHandlers :: Int
+maxWebHandlers = 128
 
 -- | Fork a thread accepting connections on each listening socket.
 forkListeners :: MsgChan WebMessage -> QSem -> [Socket]
