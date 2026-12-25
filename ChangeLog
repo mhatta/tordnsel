@@ -25,11 +25,18 @@
     - DNS: the rate limit counts IPv6 clients by /48 and /32 as well as by
       /56, at four and sixteen times the rate. Someone with a /48 could
       have 256 times the rate before.
-    - Web interface: a request for /exit-addresses with parameters it doesn't
-      know got past the kept answers, and had the list worked out anew.
-    - Connections to the exit test listeners are limited by client network
-      (32 from an IPv4 /24 or an IPv6 /56, a few times that from wider
-      networks) rather than by address (16).
+    - Web interface: behind a reverse proxy given in HTTPTrustedProxy, a
+      client that sent something malformed in X-Forwarded-For, such as
+      "junk", was taken for the proxy itself. If HTTPMetricsAllowFrom gives
+      the proxy's address too (127.0.0.1, say), anyone could read /metrics
+      that way, in every version since 0.3.0. Now nothing to the left of the
+      client's address in that header matters.
+    - Web interface: a request for /exit-addresses with parameters that make
+      no difference got past the kept answers, and had the list worked out
+      anew.
+    - Connections to the exit test listeners are limited to 16 from one IPv6
+      /64, 64 from a /56, 256 from a /48 and 1,024 from a /32, and to 512
+      from an IPv4 /24, besides 16 from one IPv4 address as before.
 
   o Robustness:
     - Exit tests leave enough file descriptors for every connection the
@@ -38,6 +45,7 @@
       everything, a warning at startup says so.
 
   o Other:
+    - X-Forwarded-For may give the client's port with an IPv4 address.
     - Exit test connections use SOCKS5 instead of SOCKS4a, which Tor doesn't
       accept for IPv6 destinations.
     - The integration test includes an exit test over IPv6, where the host

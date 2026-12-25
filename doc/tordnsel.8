@@ -312,13 +312,15 @@ counted as for \fBDNSRateLimit\fR (behind a trusted proxy, by the client in
 X-Forwarded-For), and others with "429 Too Many Requests". A request for
 \fB/torbulkexitlist\fR or \fB/exit-addresses\fR with parameters counts as 10.
 Clients on the loopback interface and trusted proxies themselves aren't
-limited: a proxy not given in \fBHTTPTrustedProxy\fR is one client. 0 means no
-limit. (Default: 100)
+limited, so give a proxy on this host in \fBHTTPTrustedProxy\fR, or nobody
+behind it is; one on another host that isn't given there counts as a single
+client. 0 means no limit. (Default: 100)
 .TP
 \fBHTTPMetricsAllowFrom \fR\fIADDRESS\fR[\fB/\fR\fIBITS\fR] ...\fP
 Serve Prometheus metrics at /metrics on the HTTP interface to clients at these
 IPv4 or IPv6 addresses or networks (behind a trusted proxy, the
-client is the one in X-Forwarded-For). Others get "404 Not Found". The metrics
+client is the one in X-Forwarded-For, so make sure that the proxy sets that
+header). Others get "404 Not Found". The metrics
 are the counters of the statistics socket, plus the number of known, running
 and exit relays, of exit addresses listed (by family) and of addresses found
 by exit tests,
