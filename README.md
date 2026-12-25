@@ -78,7 +78,8 @@ says: 32 labels of one hex digit each, least significant first, as in
 4.1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.exitlist.example.com
 ```
 
-A relay is listed at the IPv6 address its descriptor advertises if its IPv6
+A relay is listed at the IPv6 address its descriptor advertises, and at those
+[exit tests over IPv6](#configuring-tordnsel) showed it exiting from, if its IPv6
 exit policy summary (`ipv6-policy`) accepts connections to the port asked
 about (or to some port, for the "exit" form). An IPv6 exit address can only
 reach IPv6 destinations, and relays summarise their IPv6 exit policies by port
@@ -99,14 +100,15 @@ The HTTP interface (enabled with `HTTPListenAddress`) serves the same data:
 | `GET /metrics` | Prometheus metrics, for `HTTPMetricsAllowFrom` clients |
 | `GET /api/ip` | `{"IsTor":...,"IP":...}` like check.torproject.org |
 | `GET /torbulkexitlist[?ip=IP[&port=PORT]][&family=4\|6\|any]` | Exit addresses, one per line (IPv4 unless `family` says otherwise) |
-| `GET /exit-addresses` | Results of active exit tests |
+| `GET /exit-addresses[?family=4\|6\|any]` | Results of active exit tests (over IPv4 unless `family` says otherwise) |
 
 The addresses may be IPv4 or IPv6, as for DNS. To serve DNS or HTTP over both
 IPv4 and IPv6, give `DNSListenAddress` or `HTTPListenAddress` twice.
 
 Behind a reverse proxy, set `HTTPTrustedProxy` to the proxy's address so that
 `/api/ip` and `/api/v1/me` see the real client (from `X-Forwarded-For`), and
-`HTTPPublicAddress` to its public address.
+`HTTPPublicAddress` to its public address. Each client network may make 100
+requests per second (`HTTPRateLimit`); more are answered 429.
 
 ## Building
 
@@ -168,7 +170,8 @@ to authenticate if Tor can't prove it knows the cookie too. (Password
 authentication sends the password to whatever listens on the control port,
 so prefer the cookie.) TorDNSEL turns
 on `FetchUselessDescriptors` and `FetchDirInfoEarly` while it is connected, so
-that Tor downloads every router descriptor.
+that Tor downloads every router descriptor, and `AllowNonRFC953Hostnames` if it
+tests exits over IPv6 (Tor wouldn't let it choose the exit otherwise).
 
 ## Configuring TorDNSEL
 
@@ -183,7 +186,15 @@ attacks, and ANY queries get a single record (RFC 8482); see the man page.
 
 To run exit tests, you'll need to specify at least `EnableActiveTesting`,
 `TestListenAddress`, and `TestDestinationAddress`. The test destination must
-be reachable from the Internet; Tor exits connect to it.
+be reachable from the Internet; Tor exits connect to it. To test exits over IPv6
+as well, give the last two twice, with an IPv4 and an IPv6 address:
+
+```
+TestListenAddress 192.0.2.1:80,443
+TestListenAddress [2001:db8::1]:80,443
+TestDestinationAddress 192.0.2.1:80,443
+TestDestinationAddress [2001:db8::1]:80,443
+```
 
 Load a config file with the `-f` option. Options listed in
 `tordnsel.conf.sample` can also be specified on the command line, where they
@@ -220,7 +231,10 @@ DNS and HTTP answers. See [tests/integration/README.md](tests/integration/README
 
 ## Limitations
 
-Exits are listed at IPv6 addresses only as their descriptors advertise them:
-exit tests are made over IPv4 only, so an exit whose IPv6 traffic leaves from
-another address isn't found at it. Nor is it checked that an advertised IPv6
-address really is the relay's, so take care when blocking by IPv6 answers. See [TODO.md](TODO.md).
+A relay's descriptor may advertise an IPv6 address that isn't the relay's, and
+by default the relay is listed there, so take care when blocking by IPv6
+answers. The directory authorities that have IPv6 connectivity check these
+addresses; `RequireConsensusIPv6 True` lists only those that they confirm, at
+the risk of leaving some exits out. An exit can also answer an exit test from
+someone else's address: see `ExitTestIgnoreAddress` in the man page, and
+[TODO.md](TODO.md).

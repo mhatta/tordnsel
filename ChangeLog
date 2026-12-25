@@ -1,3 +1,64 @@
+0.7.0 - 2026-12-25
+  o New (IPv6):
+    - Exits can be tested over IPv6. Give TestListenAddress and
+      TestDestinationAddress a second time, with an IPv6 address (or only
+      with one), and exits whose IPv6 exit policy summaries accept one of
+      the ports are tested there. That finds exits whose IPv6 traffic
+      leaves from an address other than the one they advertise. Tests over
+      IPv4 and IPv6 are independent of each other.
+    - Addresses found that way are listed in DNS and HTTP answers, and are
+      "exit-test" ones in /api/v1/exit. /exit-addresses gives results over
+      IPv4 only, as before, unless asked with family=6 or family=any.
+    - ExitTestIgnoreAddress works for IPv6 networks.
+    - RequireConsensusIPv6 True: list a relay at the IPv6 address its
+      descriptor advertises only if the consensus has the same address,
+      that is, if enough directory authorities with IPv6 connectivity could
+      reach it there. Off by default. The metric tordnsel_ipv6_exits counts
+      the exits for which the consensus has the same address, another one
+      or none.
+
+  o Security:
+    - Web interface: a client network may make 100 requests a second
+      (HTTPRateLimit; 0 turns the limit off), and gets 429 for more. Only
+      connections were limited until now. A request for a list with
+      parameters counts as ten.
+    - DNS: the rate limit counts IPv6 clients by /48 and /32 as well as by
+      /56, at four and sixteen times the rate. Someone with a /48 could
+      have 256 times the rate before.
+    - Web interface: a request for /exit-addresses with parameters it doesn't
+      know got past the kept answers, and had the list worked out anew.
+    - Connections to the exit test listeners are limited by client network
+      (32 from an IPv4 /24 or an IPv6 /56, a few times that from wider
+      networks) rather than by address (16).
+
+  o Robustness:
+    - Exit tests leave enough file descriptors for every connection the
+      DNS and web servers may have open: 96 were set aside before, and up
+      to 256 could be needed. If the limit on open files is too low for
+      everything, a warning at startup says so.
+
+  o Other:
+    - Exit test connections use SOCKS5 instead of SOCKS4a, which Tor doesn't
+      accept for IPv6 destinations.
+    - The integration test includes an exit test over IPv6, where the host
+      has IPv6, and is required to pass with current chutney too.
+
+  o Upgrading:
+    - Nothing changes for exit tests until you give the test options an IPv6
+      address. With one, TorDNSEL turns on AllowNonRFC953Hostnames in the
+      Tor it uses, for as long as it's connected: Tor doesn't accept the
+      mappings that choose the exit for an IPv6 address otherwise.
+    - TestListenAddress and TestDestinationAddress given twice used to mean
+      the last one. Now both count, and two IPv4 addresses for
+      TestDestinationAddress are an error.
+    - If one host that isn't on the loopback interface makes many requests
+      to the web interface, such as a reverse proxy not given in
+      HTTPTrustedProxy, raise HTTPRateLimit.
+    - tordnsel_tested_exit_addresses has a family label ("ipv4", "ipv6") now;
+      use tordnsel_tested_exit_addresses{family="ipv4"} for the old number.
+    - The files in StateDirectory have new lines for IPv6 results, which
+      0.6.0 ignores, so going back to it is possible.
+
 0.6.0 - 2026-12-23
   o New (IPv6):
     - Exits are listed at the IPv6 address their descriptors advertise

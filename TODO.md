@@ -77,19 +77,21 @@ See [ChangeLog](ChangeLog).
 - [x] IPv6 networks in address patterns; wider rate limit buckets when the
   table is full; exit addresses by family in the metrics
 
+## Done in 0.7.0
+
+- [x] exit tests over IPv6, with `ExitTestIgnoreAddress` for IPv6
+- [x] compare the IPv6 addresses in descriptors with the consensus: metrics,
+  and an option to list only those it confirms (`RequireConsensusIPv6`)
+- [x] a per-client request rate limit for the web interface; the DNS one
+  counts IPv6 clients by /48 and /32 too
+- [x] reserve enough file descriptors for every web and DNS over TCP
+  connection
+
 ## Still to do
 
-- [ ] IPv6 exit tests (an IPv6 test listener and destination; SOCKS requests
-  for IPv6 addresses; IPv6 lines in the stored results;
-  `ExitTestIgnoreAddress` for IPv6). Check first that `.exit` mapping works
-  for IPv6 destinations and how `SocksPort`'s `IPv6Traffic` defaults
-- [ ] list a relay's IPv6 address only if the consensus has it (an "a" line):
-  a descriptor can advertise any address, and only authorities with IPv6
-  connectivity check it. Tell first how many authorities do, and what a relay
-  without the line means then
-- [ ] a per-client request rate limit for the web interface
-- [ ] reserve enough file descriptors for every web and DNS over TCP
-  connection when the limit is low (128 of each are allowed, 96 reserved)
+- [ ] decide whether `RequireConsensusIPv6` should be on by default. That
+  depends on how many exits on the public network it would leave out: see
+  `tordnsel_ipv6_exits` in the metrics
 - [ ] stop exit tests from listing addresses that aren't the exit's own
   (an exit chooses where a test is answered from, so this needs more than
   seeing an address twice; until then, `ExitTestIgnoreAddress` and the

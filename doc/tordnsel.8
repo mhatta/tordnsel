@@ -1,4 +1,4 @@
-.TH TORDNSEL 8 "23 December 2026" "TORDNSEL 0.6.0"
+.TH TORDNSEL 8 "25 December 2026" "TORDNSEL 0.7.0"
 
 .SH NAME
 tordnsel \- an active-testing, DNS-based list of Tor exit IP addresses
@@ -71,7 +71,9 @@ ip6.arpa). In "ip-port" queries both addresses must then be IPv6, and a "me"
 query about an IPv6 address must come from an IPv6 host (or give an IPv6
 client subnet): a connection from an IPv6 exit address can only go to an IPv6
 destination. A relay is listed at an IPv6 address if its descriptor
-advertises it (in its first \fBor-address\fR line) and its IPv6 exit policy summary
+advertises it (in its first \fBor-address\fR line; see also
+\fBRequireConsensusIPv6\fR) or an exit test over IPv6 showed it exiting from
+there, and its IPv6 exit policy summary
 (\fBipv6-policy\fR) accepts connections to the port asked about, or to some
 port for \fB{IP}.\fR\fIzone\fR. Relays give their IPv6 exit policies by port
 only, so the destination address doesn't matter, and there are no IPv6
@@ -118,8 +120,10 @@ addresses are given, as by check.torproject.org, unless \fBfamily\fR asks for
 IPv6 ones (\fB6\fR) or both (\fBany\fR). With an IPv6 \fIIP\fR, the
 addresses are those of IPv6 exits accepting \fIPORT\fR.
 .TP
-\fB/exit-addresses\fP
-The results of active exit tests.
+\fB/exit-addresses\fR[\fB?family=4\fR|\fB6\fR|\fBany\fR]\fP
+The results of active exit tests over IPv4 or, if \fBfamily\fR asks for them,
+over IPv6 (\fB6\fR) or both (\fBany\fR). Results over IPv6 are on
+"Published6" and "ExitAddress6" lines.
 .PP
 \fIIP\fR, \fIIP1\fR and \fIIP2\fR may be IPv4 or IPv6 addresses. As for DNS
 queries, an IPv6 exit address can only reach IPv6 destinations, and only the
@@ -132,6 +136,7 @@ reached at (that of \fBHTTPPublicAddress\fR, if set).
 Up to 128 requests are served at a time, at most 8 from one client network
 (a /24 for IPv4, a /56 for IPv6), 16 from an IPv6 /48 and 32 from an IPv4 /16
 or an IPv6 /32.
+A client network may make \fBHTTPRateLimit\fR requests per second.
 A client must send its request within 3 seconds (1 second when more than half
 the handlers are busy), and the whole exchange must end within 10 seconds (5
 seconds when more than half are busy). Answers to \fB/torbulkexitlist\fR and
@@ -158,7 +163,11 @@ listens on the control port, so prefer cookie authentication.
 downloads every router descriptor; their original values are restored when
 \fBtordnsel\fR disconnects. Active tests are routed through particular exits with
 controller address mappings (MAPADDRESS to "\fIaddress\fR.\fIfingerprint\fR.exit"),
-since \fBtor\fR no longer accepts .exit hostnames on its SOCKS port.
+since \fBtor\fR no longer accepts .exit hostnames on its SOCKS port. For tests
+over IPv6, \fBtordnsel\fR also sets \fBAllowNonRFC953Hostnames\fR until it
+disconnects, without which \fBtor\fR refuses such mappings to IPv6 addresses.
+(Programs using the same \fBtor\fR can then ask exits to resolve host names
+with characters like ":" and "@" in them.)
 
 .SH OPTIONS
 .TP
@@ -297,6 +306,15 @@ option (RFC 7871), if any, rather than about the resolver asking. With a
 subnet shorter than 32 bits, the query is about its network address. A
 malformed option is answered with FORMERR. (Default: True)
 .TP
+\fBHTTPRateLimit \fR\fINUM\fP
+Answer at most \fINUM\fR HTTP requests per second from each client network,
+counted as for \fBDNSRateLimit\fR (behind a trusted proxy, by the client in
+X-Forwarded-For), and others with "429 Too Many Requests". A request for
+\fB/torbulkexitlist\fR or \fB/exit-addresses\fR with parameters counts as 10.
+Clients on the loopback interface and trusted proxies themselves aren't
+limited: a proxy not given in \fBHTTPTrustedProxy\fR is one client. 0 means no
+limit. (Default: 100)
+.TP
 \fBHTTPMetricsAllowFrom \fR\fIADDRESS\fR[\fB/\fR\fIBITS\fR] ...\fP
 Serve Prometheus metrics at /metrics on the HTTP interface to clients at these
 IPv4 or IPv6 addresses or networks (behind a trusted proxy, the
@@ -320,7 +338,8 @@ than once. Set \fBHTTPPublicAddress\fR to the proxy's public address as well.
 \fBDNSRateLimit \fR\fINUM\fP
 Answer at most \fINUM\fR queries per second over UDP from each client
 network (an IPv4 /24 or an IPv6 /56), allowing bursts of up to \fINUM\fR
-queries. Of the queries over the limit, every second one gets a truncated
+queries, and at most 4 \fINUM\fR from an IPv6 /48 and 16 \fINUM\fR from an
+IPv6 /32. Of the queries over the limit, every second one gets a truncated
 response, so that real clients retry over TCP, and the rest are dropped. This
 keeps the server from being used to flood a spoofed address. At most 100,000
 client networks are tracked; while that many are, queries from other
@@ -346,17 +365,20 @@ Make exit test connections through \fBtor\fR's \fBSocksPort\fR on this IP
 address and TCP port, or on the Unix socket at this absolute path
 (\fBSocksPort unix:\fR\fIPATH\fR in the \fItorrc\fR). (Default: 127.0.0.1:9050)
 .TP
-\fBTestListenAddress \fR\fIIPADDR\fR:\fIPORT\fR,\fIPORT\fR,\fI...\fP
-Bind the exit test listeners to this IP address and these TCP ports. These ports
+\fBTestListenAddress \fR\fIIPADDR\fR:\fIPORT\fR,\fIPORT\fR,\fI...\fR | [\fIIPV6ADDR\fR]:\fIPORT\fR,\fIPORT\fR,\fI...\fP
+Bind the exit test listeners to this IP address and these TCP ports. May be
+given more than once, e.g. for IPv4 and IPv6. These ports
 are bound before dropping privileges. Don't use the loopback interface for
 \fBTestListenAddress\fR if you're redirecting connections with
 .BR iptables (8)
 because your redirected packets will be dropped as martians. This option is only
 required when \fBEnableActiveTesting\fR is set to \fBTrue\fR. (Default: none)
 .TP
-\fBTestDestinationAddress \fR\fIIPADDR\fR:\fIPORT\fR,\fIPORT\fR,\fI...\fP
+\fBTestDestinationAddress \fR\fIIPADDR\fR:\fIPORT\fR,\fIPORT\fR,\fI...\fR | [\fIIPV6ADDR\fR]:\fIPORT\fR,\fIPORT\fR,\fI...\fP
 Make exit test connections to this IP address and these TCP ports. These should
-be publicly accessible from Tor exits. This option is only required when
+be publicly accessible from Tor exits. May be given twice, for one IPv4 and one
+IPv6 address, each with a \fBTestListenAddress\fR of the same kind; exits are
+then tested over both, as their exit policies permit. This option is only required when
 \fBEnableActiveTesting\fR is set to \fBTrue\fR. (Default: none)
 .TP
 \fBRequireRunningFlag \fR\fBFalse\fR|\fBTrue\fP
@@ -365,14 +387,23 @@ false, a relay is listed while its latest descriptor is less than 48 hours old,
 running or not: that lists more relays, but also relays the directory
 authorities have stopped listing. (Default: False)
 .TP
+\fBRequireConsensusIPv6 \fR\fBFalse\fR|\fBTrue\fP
+If true, list a relay at the IPv6 address its descriptor advertises only if the
+latest consensus gives the same address for it. A relay may write anyone's
+address in its descriptor, but the directory authorities that have IPv6
+connectivity try to connect to it, and the consensus only has addresses that
+enough of them reached. If false, such addresses are listed whatever the
+consensus says. A difference may also mean that the descriptor is newer than the
+consensus. The metric tordnsel_ipv6_exits tells how many exits this concerns.
+Addresses found by exit tests are listed either way. (Default: False)
+.TP
 \fBExitTestIgnoreAddress \fR\fIADDRESS\fR[\fB/\fR\fIBITS\fR] ...\fP
-Ignore exit tests showing an exit exiting from these IPv4 addresses or
+Ignore exit tests showing an exit exiting from these IPv4 or IPv6 addresses or
 networks, and forget such results already kept (on reconfiguration, too). An
 exit can answer a test from any address it can make connections from, so this
 is how to keep addresses that many people share, such as an ISP's carrier-grade
 NAT or a known open proxy, out of the list. A relay is still listed at the
-address it advertises in its descriptor. Exit tests are made over IPv4 only,
-so IPv6 networks are accepted but have no effect yet (with a warning). May be
+address it advertises in its descriptor. May be
 given more than once. (Default: none)
 
 .SH SIGNALS
@@ -485,10 +516,11 @@ because \fBtor\fR builds a separate circuit to every exit tested. Also, if a
 particular exit is down, \fBtor\fR will keep building and failing new circuits
 until a timeout occurs.
 .PP
-Exits are listed at IPv6 addresses only as their descriptors advertise them
-(or-address): exit tests are made over IPv4 only, so an exit whose IPv6
-traffic leaves from another address isn't found at it. Nor is it checked that an
-advertised IPv6 address really is the relay's.
+A relay may advertise an IPv6 address that isn't its own, and by default it is
+listed there; see \fBRequireConsensusIPv6\fR. An exit can also answer an exit
+test, over IPv4 or IPv6, from an address that isn't its own; see
+\fBExitTestIgnoreAddress\fR. An exit whose IPv6 traffic leaves from an address
+other than the one it advertises is only found by exit tests over IPv6.
 
 .SH AUTHORS
 tup <tup.tuple@googlemail.com>. Maintained by Masayuki Hatta

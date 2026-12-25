@@ -47,7 +47,8 @@
 #DNSListenAddress [::1]:53
 
 ## Answer at most this many queries per second over UDP from each client
-## network (IPv4 /24, IPv6 /56); see the man page. 0 means no limit; TCP and
+## network (IPv4 /24, IPv6 /56, and a few times as many from an IPv6 /48 or
+## /32); see the man page. 0 means no limit; TCP and
 ## loopback aren't limited. Keep it well above what the recursive resolvers
 ## that use your list send.
 #DNSRateLimit 100
@@ -116,6 +117,12 @@
 ## default is "False".
 #RequireRunningFlag True
 
+## List a relay at the IPv6 address its descriptor advertises only if the
+## latest consensus gives the same address, which means that the directory
+## authorities with IPv6 connectivity could reach it there. The default is
+## "False".
+#RequireConsensusIPv6 True
+
 ################ HTTP interface ###########################################
 ##
 ## The web interface provides the same data as the DNS interface:
@@ -138,6 +145,11 @@
 ## that /api/ip and /api/v1/me see the real client. May be given more than
 ## once. Set HTTPPublicAddress to the proxy's public address too.
 #HTTPTrustedProxy 127.0.0.1 ::1
+
+## Answer at most this many requests per second from each client network
+## (counted as for DNSRateLimit), and others with 429. 0 means no limit;
+## loopback and trusted proxies aren't limited.
+#HTTPRateLimit 100
 
 ## Serve Prometheus metrics at /metrics on the HTTP interface to these
 ## addresses or networks (others get 404). May be given more than once.
@@ -165,15 +177,19 @@
 ## These ports are bound before dropping privileges. Don't use the loopback
 ## interface for TestListenAddress if you're redirecting connections with
 ## iptables because your redirected packets will be dropped as martians.
-## This option is only required when EnableActiveTesting is set to True.
+## This option is only required when EnableActiveTesting is set to True. To
+## test exits over IPv6 too, give it again with an IPv6 address.
 #TestListenAddress 10.0.0.1:80,443,110,53,22,5190,6667,9030
+#TestListenAddress [2001:db8::1]:80,443,110,53,22,5190,6667,9030
 
 ## Make exit test connections to this IP address and these TCP ports. These
 ## should be publicly accessible from Tor exit nodes. This option is only
-## required when EnableActiveTesting is set to True.
+## required when EnableActiveTesting is set to True. It may be given once for
+## IPv4 and once for IPv6.
 #TestDestinationAddress 10.0.0.1:80,443,110,53,22,5190,6667,9030
+#TestDestinationAddress [2001:db8::1]:80,443,110,53,22,5190,6667,9030
 
-## Ignore exit tests showing an exit exiting from these IPv4 addresses or
+## Ignore exit tests showing an exit exiting from these IP addresses or
 ## networks. An exit can answer a test from any address it can make
 ## connections from (an open proxy, a host behind an ISP's carrier-grade
 ## NAT), so list here addresses that many people share and that should
